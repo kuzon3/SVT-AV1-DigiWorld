@@ -12,6 +12,7 @@
 
 #include "definitions.h"
 #include "full_loop.h"
+#include "transforms.h"
 #include "pcs.h"
 #include "rd_cost.h"
 #include "aom_dsp_rtcd.h"
@@ -1774,12 +1775,240 @@ static void merge_dc_rows(MacroblockPlane* p, const MacroblockPlane* dc, int16_t
     }
 }
 
+// DigiWorld Focus. Score an AC change against both the incoming seam and
+// the right and bottom samples later intra blocks can use for prediction.
+static int dw_crossing(int src, int dec) {
+    return abs(src)<=8 && abs(dec)>=16 && abs(dec-src)>=16;
+}
+// Intra density in Q8. Only read completed superblocks in this tile.
+// One 4x4 mode-info entry spans two chroma samples along the boundary.
+static int dw_outgoing_risk(const PictureControlSet *pcs,const DwVBoundary *edge,int w,int h) {
+    int mx=edge->x/2,my=edge->y/2,seen=0,intra=0;
+    const int cols=pcs->ppcs->aligned_width/4, rows=pcs->ppcs->aligned_height/4;
+    if(edge->top && my>0) for(int x=mx;x<MIN(mx+w/2,cols);x++) {
+        const MbModeInfo *mi=pcs->mi_grid_base[(my-1)*pcs->mi_stride+x];
+        if(mi){seen++;intra+=is_intra_mode(mi->block_mi.mode);}
+    }
+    if(edge->left && mx>0) for(int y=my;y<MIN(my+h/2,rows);y++) {
+        const MbModeInfo *mi=pcs->mi_grid_base[y*pcs->mi_stride+mx-1];
+        if(mi){seen++;intra+=is_intra_mode(mi->block_mi.mode);}
+    }
+    int local=seen?(intra*256+seen/2)/seen:0;
+    {
+        // Sample one mode per 16x16 luma cell over the completed upper-left
+        // region, up to 12 superblocks back. At a tile edge, use a shorter
+        // history only if the single immediate edge is entirely intra.
+        int sx=mx&~15,sy=my&~15,density=0,count=0;
+        for(int y=MAX(edge->ymin,sy-192);y<MIN(rows,sy+16);y+=4)
+            for(int x=MAX(edge->xmin,sx-192);x<MIN(cols,sx+16);x+=4){
+                if(x>=sx && y>=sy)continue;
+                const MbModeInfo *mi=pcs->mi_grid_base[y*pcs->mi_stride+x];
+                if(mi){count++;density+=is_intra_mode(mi->block_mi.mode);}
+            }
+        if(count<16)return 0;
+        int one_side=(sx==edge->xmin||sy==edge->ymin)&&local==256;
+        if(one_side && density*3>=count*2)return local;
+        // Suppress high edge drift only in areas dominated by intra coding.
+        // This includes inter-coded islands surrounded by intra-coded blocks.
+        const int threshold=7;
+        return density*8>=threshold*count ? (local+256*density/count)/2 : 0;
+    }
+}
+// Squared movement and coherent bias are both costly on exposed edges.
+// Scale to 64 samples so a short side has comparable protection.
+static int dw_edge_cost(const PictureControlSet *pcs,const DwVBoundary *edge,const uint16_t *a,const uint16_t *b,int w,int h){
+    int energy=0,n=0;
+    for(int side=0;side<2;side++){
+        if(side?edge->y+h>=pcs->ppcs->aligned_height/2:edge->x+w>=pcs->ppcs->aligned_width/2)continue;
+        int len=side?w:h,bias=0;
+        for(int i=0;i<len;i++){
+            int k=side?(h-1)*w+i:i*w+w-1;
+            int delta=(int)b[k]-a[k];
+            energy+=delta*delta;bias+=delta;
+        }
+        // Count the corner on both sides, as it can feed both predictors.
+        energy+=(bias*bias+len/2)/len;n+=len;
+    }
+    return n?(energy*64+n/2)/n:0;
+}
+
+// Relay reads completed superblocks in the current tile. Sample one mode
+// per 16x16 luma cell. A warning may be raised locally or inherited from
+// the left or above. No future predictors or saved reconstruction are used.
+static bool dw_relay_veto(const PictureControlSet *pcs, const DwVBoundary *edge, bool high_drift) {
+    const bool warned = *edge->relay_warning;
+    if (!high_drift && !warned)
+        return false;
+
+    const int sx = (edge->x / 2) & ~15;
+    const int sy = (edge->y / 2) & ~15;
+    const int radius = warned ? 48 : 16; // one or three 64x64 superblocks in 4x4 units
+    const int x_end = MIN((int)pcs->ppcs->aligned_width / 4, sx + 16);
+    const int y_end = MIN((int)pcs->ppcs->aligned_height / 4, sy + 16);
+    int close_count = 0, close_intra = 0, total = 0, intra = 0;
+    for (int y = MAX(edge->ymin, sy - radius); y < y_end; y += 4) {
+        for (int x = MAX(edge->xmin, sx - radius); x < x_end; x += 4) {
+            if (x >= sx && y >= sy)
+                continue;
+            const MbModeInfo *mi = pcs->mi_grid_base[y * pcs->mi_stride + x];
+            if (!mi)
+                continue;
+            const int spatial = is_intra_mode(mi->block_mi.mode);
+            total++;
+            intra += spatial;
+            if (x >= sx - 16 && y >= sy - 16) {
+                close_count++;
+                close_intra += spatial;
+            }
+        }
+    }
+    if (close_count < 16)
+        return false;
+    if (high_drift && 4 * close_intra >= close_count) {
+        *edge->relay_warning = true;
+        return true;
+    }
+    return warned && 4 * close_intra >= 3 * close_count && 4 * intra >= 3 * total;
+}
+
+// A coherent shift of at least four 10-bit levels on either outgoing
+// edge can be repeated by neighboring predictors. Compare the normalized
+// edge cost with the reduction in squared error inside the transform.
+static bool dw_high_edge_drift(const PictureControlSet *pcs, const DwVBoundary *edge,
+                               const uint16_t *before, const uint16_t *after, int w, int h, int gain) {
+    int right = 0, bottom = 0;
+    for (int y = 0; y < h; ++y)
+        right += after[y * w + w - 1] - before[y * w + w - 1];
+    for (int x = 0; x < w; ++x)
+        bottom += after[(h - 1) * w + x] - before[(h - 1) * w + x];
+    return (abs(right) >= 4 * h || abs(bottom) >= 4 * w) &&
+           dw_edge_cost(pcs, edge, before, after, w, h) > 4 * gain;
+}
+
+static int dw_live_try(const PictureControlSet *pcs, const DwVBoundary *edge, TxSize tx, TxType ty, uint16_t *last, const int16_t *scan,
+                       int32_t *q, int32_t *dq, const QmVal *iq, int ac, int shift) {
+    const uint16_t *s=edge->source, *p=edge->pred;
+    int w=tx_size_wide[tx], h=tx_size_high[tx], end=*last;
+    if(!s || !p || !end || w>32 || h>32 || w<8 || h<8 || end>w*h)return 0;
+    int left=edge->left, top=edge->top, ss=edge->ss, ps=edge->ps;
+    if(!left && !top)return 0;
+    // Skip neutral chroma and natural source edges before doing inverse transforms.
+    const int red=640;
+    int potential=0;
+    if(left)for(int y=0;y<h;y++)
+        potential+=s[y*ss]>=red && abs(s[y*ss]-s[y*ss-1])<=8;
+    if(top)for(int x=0;x<w;x++)
+        potential+=s[x]>=red && abs(s[x]-s[x-ss])<=8;
+    if(potential<3)return 0;
+
+    DECLARE_ALIGNED(32,int32_t,tmp[1024]);
+    DECLARE_ALIGNED(32,uint16_t,rec[2][1024]);
+    int best=-1,bq=0,bdq=0,stop=end,oldmarks=0;
+    int64_t bestscore=0;
+    bool high_drift = false;
+    int risk=0;
+    // Do not remove an existing level or change DC. Permit one new AC level.
+    const int limit=MIN(w*h,32);
+    memcpy(tmp,dq,w*h*sizeof(*dq));
+    for(int k=end;k<w*h;k++)tmp[scan[k]]=0;
+    for(int j=0;j<2*limit-1;j++){
+        int k=(j+1)/2,pos=scan[k],level=0,val=0;
+        if(k){
+            int weight=iq?iq[pos]:(1<<AOM_QM_BITS);
+            int step=(ac*weight+(1<<(AOM_QM_BITS-1)))>>AOM_QM_BITS;
+            level=(k>=end?0:q[pos])+((j&1)?1:-1);
+            if(step<=0 || !level || abs(level)>32767)continue;
+            int v=(int)(((int64_t)abs(level)*step)>>shift);
+            if(!v || v>131071)continue;
+            val=level<0?-v:v;
+            tmp[pos]=val;
+        }
+        svt_aom_inv_transform_recon(tmp,CONVERT_TO_BYTEPTR((uint16_t*)p),ps,
+            CONVERT_TO_BYTEPTR(rec[j!=0]),w,tx,EB_TEN_BIT,ty,PLANE_TYPE_UV,MAX(end,k+1),0);
+        if(!j){
+            int own=0;
+            for(int a=0;a<2;a++){
+                if(a?!top:!left)continue;
+                for(int u=0;u<(a?w:h);u++){
+                    int b=a?u:u*ss, z=a?u:u*w, o=a?u-ps:u*ps-1;
+                    int src=s[b], prev=s[b-(a?ss:1)], dec=rec[0][z];
+                    if(src>=red && dw_crossing(src-prev,dec-p[o])){
+                        oldmarks++;
+                        own+=abs(dec-src)>abs(p[o]-prev);
+                    }
+                }
+            }
+            if(oldmarks<4 || own*2<oldmarks)return 0;
+            risk=dw_outgoing_risk(pcs,edge,w,h);
+            continue;
+        }
+        tmp[pos]=k<end?dq[pos]:0;
+        int gain=0,rim=0,tail=0,gone=0,invalid=0,drop=0;
+        for(int y=0;y<h && !invalid;y++)for(int x=0;x<w;x++){
+            int z=y*w+x, b=y*ss+x, orig=s[b], u=rec[0][z], v=rec[1][z];
+            if(u==v)continue;
+            int e=u-orig,g=v-orig,change=e*e-g*g;
+            gain+=change;tail+=(abs(e)>=16)-(abs(g)>=16);
+            if(x==w-1 || y==h-1 || (!x&&!left) || (!y&&!top))rim+=change;
+            if(abs(v-u)>12){invalid=1;break;}
+            for(int axis=0;axis<2;axis++){
+                if(axis?y||!top:x||!left)continue;
+                int po=p[y*ps+x-(axis?ps:1)],d=orig-s[b-(axis?ss:1)];
+                int was=dw_crossing(d,u-po),now=dw_crossing(d,v-po);
+                if(now&&!was){invalid=1;break;}
+                if(abs(d)<=8)drop+=abs(u-po-d)-abs(v-po-d);
+                if(orig>=red)gone+=was-now;
+            }
+        }
+        if(invalid || gain<=0 || rim<0 || tail<0 || drop<=0 || gone<3)continue;
+        // Forbid a new sharp sample pair anywhere inside the transform.
+        for(int y=0;y<h && !invalid;y++)for(int x=0;x<w;x++){
+            int z=y*w+x,b=y*ss+x;
+            for(int a=0;a<2;a++){
+                if(a?!y:!x)continue;
+                int o=z-(a?w:1),d=s[b]-s[b-(a?ss:1)];
+                if(dw_crossing(d,rec[1][z]-rec[1][o])&&!dw_crossing(d,rec[0][z]-rec[0][o])){
+                    invalid=1;break;
+                }
+            }
+        }
+        int64_t score=gone*32768LL+drop*32LL+gain+rim-8*MAX(0,k-end);
+        if(!invalid && risk){
+            int cost=dw_edge_cost(pcs,edge,rec[0],rec[1],w,h);
+            // Retain the unmodified transform if no candidate has a positive balance.
+            const int weight=1024;
+            score-=(int64_t)weight*risk*cost/256;
+        }
+        if(!invalid && score>bestscore){
+            high_drift = dw_high_edge_drift(pcs, edge, rec[0], rec[1], w, h, gain);
+            bestscore=score;best=pos;bq=level;bdq=val;stop=MAX(end,k+1);
+        }
+    }
+    if (best < 0 || dw_relay_veto(pcs, edge, high_drift))
+        return 0;
+    for(int k=end;k<stop;k++)q[scan[k]]=dq[scan[k]]=0;
+    q[best]=bq;dq[best]=bdq;*last=(uint16_t)stop;
+    return 1;
+}
+
 uint8_t svt_aom_quantize_inv_quantize(PictureControlSet* pcs, ModeDecisionContext* ctx, int32_t* coeff,
                                       int32_t* quant_coeff, int32_t* recon_coeff, uint32_t qindex,
                                       int32_t segmentation_qp_offset, TxSize txsize, uint16_t* eob,
                                       uint32_t component_type, uint32_t bit_depth, TxType tx_type,
                                       int16_t txb_skip_context, int16_t dc_sign_context, PredictionMode pred_mode,
                                       uint32_t lambda, bool is_encode_pass) {
+    return svt_aom_quantize_inv_quantize_with_boundary(
+        pcs, ctx, coeff, quant_coeff, recon_coeff, qindex, segmentation_qp_offset, txsize, eob,
+        component_type, bit_depth, tx_type, txb_skip_context, dc_sign_context, pred_mode, lambda,
+        is_encode_pass, NULL);
+}
+
+uint8_t svt_aom_quantize_inv_quantize_with_boundary(PictureControlSet* pcs, ModeDecisionContext* ctx, int32_t* coeff,
+                                      int32_t* quant_coeff, int32_t* recon_coeff, uint32_t qindex,
+                                      int32_t segmentation_qp_offset, TxSize txsize, uint16_t* eob,
+                                      uint32_t component_type, uint32_t bit_depth, TxType tx_type,
+                                      int16_t txb_skip_context, int16_t dc_sign_context, PredictionMode pred_mode,
+                                      uint32_t lambda, bool is_encode_pass, const DwVBoundary *edge) {
     // the last RDOQ result becomes the previous one, unless this call rewrites its coefficients
     ctx->rdoq_rate_prev_qcoeff = ctx->rdoq_rate_qcoeff == (const TranLow*)quant_coeff ? NULL : ctx->rdoq_rate_qcoeff;
     ctx->rdoq_rate_prev        = ctx->rdoq_rate;
@@ -1960,6 +2189,13 @@ uint8_t svt_aom_quantize_inv_quantize(PictureControlSet* pcs, ModeDecisionContex
     // in a single place.
     if (component_type == COMPONENT_LUMA && ctx->coeff_shaving_ctrls.enabled && *eob > 1) {
         *eob = shave_coeff(quant_coeff, recon_coeff, coeff, *eob, txsize, tx_type, lambda, &ctx->coeff_shaving_ctrls);
+        ctx->rdoq_rate_qcoeff = NULL;
+    }
+
+    if (edge && is_encode_pass && is_inter && plane == PLANE_V && q_index > 0 && !pcs->ppcs->is_ref &&
+        dw_live_try(pcs, edge, txsize, tx_type, eob, scan_order->scan, quant_coeff, recon_coeff, iq_matrix,
+                    candidate_plane.dequant_qtx[1], qparam.log_scale)) {
+        // The cached rate belongs to the original coefficient vector.
         ctx->rdoq_rate_qcoeff = NULL;
     }
 

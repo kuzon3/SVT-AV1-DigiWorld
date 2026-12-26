@@ -20,6 +20,9 @@
 #include <ctype.h>
 #include "app_context.h"
 #include "app_config.h"
+#ifdef DW_MEDIA
+#include "dw_media.h"
+#endif
 #include "EbSvtAv1ErrorCodes.h"
 #include "EbSvtAv1Metadata.h"
 #include "app_input_y4m.h"
@@ -765,6 +768,365 @@ static void convert_input_bit_depth(EbConfig* app_cfg, const EbSvtIOFormat* src)
 // them into the input buffer
 /************************************/
 
+// Windows x64 private study only. Video is always planar 1080p 10-bit Y4M.
+// Only the reader touches input. The main thread borrows a picture until send_picture returns.
+// Events and segment arrays remain immutable and live until the encoder has shut down.
+#include <intrin.h>
+#include <immintrin.h>
+#include <process.h>
+enum { RD_GOP=161, RD_SLOTS=192, RD_CELLS=510, RD_W=960, RD_H=540, RD_BYTES=1920*1080*3 };
+typedef struct {
+    SvtAv1RoiMapEvt event;
+    uint8_t ids[RD_CELLS];
+} RedRecord;
+typedef struct {
+    FILE *file, *dump;
+    HANDLE room, ready, thread, mapping;
+    const uint8_t *view[2];
+    size_t align;
+    size_t offset;
+    uint8_t *ring;
+    RedRecord *records;
+    struct RedGroup *groups;
+    SvtAv1RoiMap map;
+    int n;
+    volatile LONG stop;
+    uint8_t hits[RD_GOP][RD_CELLS], moves[RD_GOP][RD_CELLS];
+    LARGE_INTEGER start, frequency;
+    LONGLONG ticks, first;
+} LiveRed;
+
+static void rd_fail(const char *msg) {
+    fprintf(stderr, "\nLive detector error: %s\n", msg);
+    exit(EXIT_FAILURE);
+}
+// Send each immutable row to SVT as soon as the two-frame lookahead is complete.
+// Only rate control on empty rows needs the eventual group decision. The reader
+// can always finish a full 161-frame group inside the 192-slot stream buffer.
+typedef struct RedGroup {
+    HANDLE event;
+    int hold;
+} RedGroup;
+static int rd_decide(void *arg) {
+    RedGroup *g=arg;
+    if (WaitForSingleObject(g->event,60000)!=WAIT_OBJECT_0) rd_fail("group decision timeout");
+    return g->hold;
+}
+static void rd_length(const char *name,int frames,int stride) {
+    FILE *fp=NULL;
+    if (fopen_s(&fp,name,"rb") || !fp) rd_fail("missing static profile map");
+    if (fseek(fp,0,SEEK_END) || ftell(fp)!=(long)frames*stride) rd_fail("profile length mismatch");
+    fclose(fp);
+}
+static inline __m256i rd_load(const uint16_t *p) {
+    return _mm256_loadu_si256((const __m256i*)p);
+}
+static inline int rd_count(__m256i mask) {
+    return (int)__popcnt((unsigned)_mm256_movemask_epi8(mask))/2;
+}
+// The Python reference wraps the first sampled Y column to column 1918.
+// Only cells with enough ridge samples ever need these luma loads.
+static bool rd_smooth(const uint16_t *y,int x0,int y0,int bottom) {
+    int sharp=0;
+    for(int r=y0;r<bottom;++r) {
+        const uint16_t *line=y+(size_t)r*2*1920;
+        for(int x=x0;x<x0+32;++x)
+            sharp+=abs((int)line[2*x]-(int)line[x?2*x-2:1918])>=48;
+        if(sharp>=64) return false;
+    }
+    return true;
+}
+static void rd_scan(LiveRed *d,int j,const uint8_t *pic,const uint8_t *prev) {
+    const uint16_t *y=(const uint16_t*)pic;
+    const uint16_t *v=y+RD_W*RD_H*5;
+    const uint16_t *old=prev?(const uint16_t*)prev+RD_W*RD_H*5:NULL;
+    const __m256i red=_mm256_set1_epi16(639), change=_mm256_set1_epi16(39), ridge=_mm256_set1_epi16(103);
+    for(int cell=0;cell<RD_CELLS;++cell) {
+        int x0=cell%30*32,y0=cell/30*32,bottom=y0+32>RD_H?RD_H:y0+32;
+        int bright=0,moved=0;
+        for(int r=y0;r<bottom;++r) {
+            const int above=(r<12?0:r-12)*RD_W;
+            const int below=(r+12<RD_H?r+12:RD_H-1)*RD_W;
+            for(int x=x0;x<x0+32;x+=16) {
+                const int k=r*RD_W+x;
+                __m256i a=rd_load(v+k);
+                if(bright>=24) break;
+                __m256i hot=_mm256_cmpgt_epi16(a,red);
+                if(_mm256_testz_si256(hot,hot)) continue;
+                if(x==0 || x==RD_W-16) {
+                    for(int u=x;u<x+16;++u) {
+                        int sample=v[r*RD_W+u];
+                        if(sample<640) continue;
+                        int l=u<12?0:u-12,rt=u+12>=RD_W?RD_W-1:u+12;
+                        bright+=(2*sample-v[r*RD_W+l]-v[r*RD_W+rt]>=104 ||
+                                 2*sample-v[above+u]-v[below+u]>=104);
+                    }
+                } else {
+                    __m256i lr=_mm256_add_epi16(rd_load(v+k-12),rd_load(v+k+12));
+                    __m256i tb=_mm256_add_epi16(rd_load(v+above+x),rd_load(v+below+x));
+                    __m256i high=_mm256_sub_epi16(_mm256_add_epi16(a,a),_mm256_min_epi16(lr,tb));
+                    bright+=rd_count(_mm256_and_si256(hot,_mm256_cmpgt_epi16(high,ridge)));
+                }
+            }
+            if(bright>=24) break;
+        }
+        d->hits[j][cell]=(uint8_t)(bright>=24 && rd_smooth(y,x0,y0,bottom));
+        if(old && (d->hits[j][cell] || d->hits[j-1][cell])) {
+            for(int r=y0;r<bottom && moved<18;++r) {
+                int k=r*RD_W+x0;
+                for(int i=0;i<32;i+=16)
+                    moved+=rd_count(_mm256_cmpgt_epi16(_mm256_abs_epi16(_mm256_sub_epi16(
+                        rd_load(v+k+i),rd_load(old+k+i))),change));
+            }
+        }
+        d->moves[j][cell]=(uint8_t)(moved>=18);
+    }
+}
+// A node uses motion from j and j+1. The neighbor weight also needs node j+1,
+// so finalize a row two frames after reading it. Never use a future group.
+static int rd_finalize(LiveRed *d,int base,int j,int n) {
+        RedRecord *rec=&d->records[base+j];
+        SvtAv1RoiMapEvt *e=&rec->event;
+        e->start_picture_number=(uint64_t)(base+j);
+        e->b64_seg_map=rec->ids;
+        e->next=base+j+1<d->n?&rec[1].event:NULL;
+        int core=0,ring=0;
+        for(int c=0;c<RD_CELLS;++c) {
+            if(d->hits[j][c]) {rec->ids[c]=2; ++core;}
+            else if((j && d->hits[j-1][c]) || (j+1<n && d->hits[j+1][c])) {rec->ids[c]=1; ++ring;}
+        }
+        if(core+ring>=64) {
+            memset(rec->ids,0,RD_CELLS);
+            core=ring=0;
+        }
+        // The ROI reader assigns consecutive segment IDs in descending Q offset order.
+        if(ring) e->seg_qp[++e->max_seg_id]=-12;
+        if(core) {
+            e->seg_qp[++e->max_seg_id]=-24;
+            if(!ring) for(int c=0;c<RD_CELLS;++c) rec->ids[c]>>=1;
+        }
+
+        if(d->dump) {
+            fprintf(d->dump,"%d",base+j);
+            for(int c=0;c<RD_CELLS;++c) {
+                int q=e->seg_qp[rec->ids[c]];
+                fputs(q==-24?" -24":q==-12?" -12":" 0",d->dump);
+            }
+            fputc('\n',d->dump);
+        }
+        e->live_active=(uint8_t)(core+ring>0);
+        e->live_group=&d->groups[base/RD_GOP];
+        e->live_decide=rd_decide;
+        e->live_audit=(uint8_t)(d->dump!=NULL);
+        return core+ring>0;
+}
+static const uint8_t *rd_pic(LiveRed *d,int i) {
+    if(!d->mapping) return d->ring+(size_t)(i%RD_SLOTS)*RD_BYTES;
+    size_t start=d->offset+(size_t)(i-i%RD_GOP)*(RD_BYTES+6);
+    return d->view[(i/RD_GOP)%2]+(start%d->align)+(size_t)(i%RD_GOP)*(RD_BYTES+6)+6;
+}
+static bool rd_retire(LiveRed *d,int slot) {
+    if(WaitForSingleObject(d->room,INFINITE)!=WAIT_OBJECT_0) rd_fail("retire group");
+    if(InterlockedCompareExchange(&d->stop,0,0)) return false;
+    if(!UnmapViewOfFile(d->view[slot])) rd_fail("release mapping");
+    d->view[slot]=NULL;
+    return true;
+}
+static unsigned __stdcall rd_worker(void *opaque) {
+    LiveRed *d=(LiveRed*)opaque;
+    for(int base=0;base<d->n;base+=RD_GOP) {
+        int count=d->n-base<RD_GOP?d->n-base:RD_GOP;
+        LARGE_INTEGER a,b;
+        if(d->mapping) {
+            int slot=(base/RD_GOP)%2;
+            if(d->view[slot] && !rd_retire(d,slot)) return 0;
+            size_t begin=d->offset+(size_t)base*(RD_BYTES+6);
+            size_t aligned=begin-begin%d->align;
+            d->view[slot]=MapViewOfFile(d->mapping,FILE_MAP_READ,(DWORD)(aligned>>32),(DWORD)aligned,
+                                       begin-aligned+(size_t)count*(RD_BYTES+6));
+            if(!d->view[slot]) rd_fail("map group");
+        }
+        int active=0,published=0;
+        bool decided=false;
+        for(int j=0;j<count+2;++j) {
+            if(j<count) {
+            if(!d->mapping && WaitForSingleObject(d->room,INFINITE)!=WAIT_OBJECT_0) rd_fail("room semaphore");
+            if(InterlockedCompareExchange(&d->stop,0,0)) return 0;
+            int idx=base+j;
+            const uint8_t *p=rd_pic(d,idx);
+            if(d->mapping) {
+                if(memcmp(p-6,"FRAME\n",6)) rd_fail("frame delimiter");
+            } else {
+#ifdef DW_MEDIA
+                if (dw_input()) {
+                    if (!dw_read((uint8_t *)p, NULL, NULL)) rd_fail("media decode error");
+                } else
+#endif
+                {
+                char mark[6];
+                if(fread(mark,1,6,d->file)!=6 || memcmp(mark,"FRAME\n",6) ||
+                   fread((void*)p,1,RD_BYTES,d->file)!=RD_BYTES) rd_fail("incomplete Y4M frame");
+                }
+            }
+            QueryPerformanceCounter(&a);
+            rd_scan(d,j,p,j?rd_pic(d,idx-1):NULL);
+            } else QueryPerformanceCounter(&a);
+            if(j>0 && j<=count) {
+                int k=j-1;
+                for(int c=0;c<RD_CELLS;++c)
+                    d->hits[k][c]&=(uint8_t)(d->moves[k][c] || (j<count && d->moves[j][c]));
+            }
+            if(j>=2) {
+                active+=rd_finalize(d,base,j-2,count);
+                int done=j-1,remaining=count-done;
+                // Publish as soon as no possible suffix can change the hold decision.
+                bool hold=2*active>=count;
+                if(!decided && (hold || 2*(active+remaining)<count)) {
+                    RedGroup *g=&d->groups[base/RD_GOP];
+                    g->hold=hold;
+                    if(!SetEvent(g->event)) rd_fail("notify rate control");
+                    decided=true;
+                }
+                if(!base && !published) {
+                    QueryPerformanceCounter(&b);
+                    d->first=b.QuadPart-d->start.QuadPart;
+                }
+                if(!ReleaseSemaphore(d->ready,1,NULL)) rd_fail("publish frame");
+                published=done;
+            }
+            QueryPerformanceCounter(&b);
+            d->ticks+=b.QuadPart-a.QuadPart;
+        }
+        if(published!=count) rd_fail("unpublished rows");
+    }
+    if(d->mapping) {
+        int groups=(d->n+RD_GOP-1)/RD_GOP;
+        for(int k=groups>1?groups-2:0;k<groups;++k)
+            if(!rd_retire(d,k%2)) return 0;
+    }
+    return 0;
+}
+static bool rd_supported(const EbConfig* cfg) {
+    return IsProcessorFeaturePresent(PF_AVX2_INSTRUCTIONS_AVAILABLE) && cfg->y4m_input &&
+        cfg->input_bit_depth == 10 && cfg->config.encoder_bit_depth == 10 &&
+        cfg->config.encoder_color_format == EB_YUV420 && cfg->input_padded_width == 1920 &&
+        cfg->input_padded_height == 1080 && cfg->config.roi_map_block_size == 64 &&
+        cfg->buffered_input == -1 && !cfg->frames_to_be_skipped &&
+        cfg->frames_to_be_encoded > 0 && cfg->frames_to_be_encoded <= 1000000 &&
+        !cfg->config.multiply_keyint && cfg->config.intra_period_length == RD_GOP - 1 &&
+        cfg->config.enc_mode == ENC_M6;
+}
+
+// Decide before the normal file mapping is opened. An explicit ROI source always wins.
+void configure_animation_reader(EbConfig* cfg) {
+    if (cfg->config.tune != SVT_AV1_TUNE_ANIMATION || cfg->live_red)
+        return;
+    if (cfg->roi_map_file) {
+        fprintf(stderr, "Animation: using the supplied ROI map instead of automatic Live.\n");
+        return;
+    }
+    if (!rd_supported(cfg) || cfg->config.pred_structure != RANDOM_ACCESS ||
+        cfg->config.superres_mode || cfg->config.resize_mode || cfg->config.intra_refresh_type != 2 ||
+        cfg->config.aq_mode != 2) {
+        fprintf(stderr, "Animation: automatic Live inactive. Requires P6, fixed closed GOP 161, random access, "
+                "AQ 2, AVX2, 1920x1080 10-bit 4:2:0 input with known length (-n for pipes), "
+                "64-pixel ROI, no skip, buffering, resize or superres.\n");
+        return;
+    }
+    cfg->live_red = 1;
+    cfg->mmap.allow = false;
+    fprintf(stderr, "Animation: Live enabled with Sustained detection.\n");
+}
+
+void rd_begin(EbConfig *cfg) {
+    if (!rd_supported(cfg) || cfg->mmap.enable)
+        rd_fail("requires AVX2, 1080p10 420 input, known frame count, keyint 161 and P6");
+    LiveRed *d=calloc(1,sizeof(*d));
+    if(!d) rd_fail("state allocation");
+    cfg->live_red_state=d;
+    QueryPerformanceFrequency(&d->frequency);
+    QueryPerformanceCounter(&d->start);
+    d->n=(int)cfg->frames_to_be_encoded;
+#ifdef DW_MEDIA
+    if (!dw_scan_ready())
+#endif
+    {
+        if(cfg->config.static_background || cfg->config.shade_boost) rd_length("shade.bin",d->n,511);
+        if(cfg->config.static_background>=3) rd_length("static.bin",d->n,510);
+    }
+    const int ng=(d->n+RD_GOP-1)/RD_GOP;
+    d->groups=calloc((size_t)ng,sizeof(*d->groups));
+    if(!d->groups) rd_fail("group allocation");
+    for(int i=0;i<ng;++i) {
+        d->groups[i].event=CreateEvent(NULL,TRUE,FALSE,NULL);
+        if(!d->groups[i].event) rd_fail("group event");
+    }
+    d->file=cfg->input_file;
+    d->records=calloc((size_t)d->n,sizeof(*d->records));
+    if(!d->records) rd_fail("map allocation");
+    d->map.evt_list=&d->records[0].event;
+    d->map.evt_num=(uint32_t)d->n;
+    if(cfg->live_red==2) {
+        d->dump=fopen("live-map.txt","wx");
+        if(!d->dump) rd_fail("use an empty audit directory");
+    }
+    d->ready=CreateSemaphore(NULL,0,d->n,NULL);
+    bool is_disk=d->file!=stdin && !cfg->input_file_is_fifo;
+    d->room=CreateSemaphore(NULL,is_disk?0:RD_SLOTS,RD_SLOTS,NULL);
+    if(!d->ready || !d->room) rd_fail("semaphore allocation");
+    if(is_disk) {
+        HANDLE fh=(HANDLE)_get_osfhandle(_fileno(d->file));
+        LARGE_INTEGER size;
+        d->offset=(size_t)_ftelli64(d->file);
+        if(!GetFileSizeEx(fh,&size) || d->offset>65536 ||
+           (size_t)size.QuadPart<d->offset+(size_t)d->n*(RD_BYTES+6)) rd_fail("short Y4M");
+        d->mapping=CreateFileMappingW(fh,NULL,PAGE_READONLY,0,0,NULL);
+        if(!d->mapping) rd_fail("mapping failed");
+        SYSTEM_INFO info;
+        GetSystemInfo(&info);
+        d->align=info.dwAllocationGranularity;
+    } else {
+        d->ring=malloc((size_t)RD_SLOTS*RD_BYTES);
+        if(!d->ring) rd_fail("ring allocation");
+    }
+    d->thread=(HANDLE)_beginthreadex(NULL,0,rd_worker,d,0,NULL);
+    if(!d->thread) rd_fail("thread launch");
+}
+static void rd_get(EbConfig *cfg,EbBufferHeaderType *header,EbSvtIOFormat *original) {
+    if(!cfg->live_red_state) rd_fail("reader not initialized");
+    LiveRed *d=cfg->live_red_state;
+    if(WaitForSingleObject(d->ready,INFINITE)!=WAIT_OBJECT_0) rd_fail("wait for frame");
+    EbSvtIOFormat *io=(EbSvtIOFormat*)header->p_buffer;
+    *original=*io;
+    io->luma=(uint8_t*)rd_pic(d,(int)cfg->processed_frame_count);
+    io->cb=io->luma+1920*1080*2;
+    io->cr=io->cb+RD_W*RD_H*2;
+    io->y_stride=1920;
+    io->cb_stride=io->cr_stride=RD_W;
+    header->n_filled_len=RD_BYTES;
+}
+void rd_finish(EbConfig *cfg) {
+    LiveRed *d=cfg->live_red_state;
+    if(!d) return;
+    InterlockedExchange(&d->stop,1);
+    ReleaseSemaphore(d->room,1,NULL);
+    if(WaitForSingleObject(d->thread,5000)!=WAIT_OBJECT_0) rd_fail("reader shutdown");
+    fprintf(stderr,"\nLiveRed frames=%d scan_ms=%.3f first_group_ms=%.3f\n",d->n,
+            1000.0*d->ticks/d->frequency.QuadPart,1000.0*d->first/d->frequency.QuadPart);
+    if(d->dump && fclose(d->dump)) rd_fail("audit write");
+    for(int i=0;i<2;++i) if(d->view[i]) UnmapViewOfFile(d->view[i]);
+    if(d->mapping) CloseHandle(d->mapping);
+    CloseHandle(d->room);
+    CloseHandle(d->ready);
+    CloseHandle(d->thread);
+    free(d->records);
+    for(int i=0;i<(d->n+RD_GOP-1)/RD_GOP;++i) CloseHandle(d->groups[i].event);
+    free(d->groups);
+    free(d->ring);
+    free(d);
+    cfg->live_red_state=NULL;
+}
+
 void process_input_buffer(EncChannel* channel) {
     EbConfig*           app_cfg          = channel->app_cfg;
     uint8_t             is_16bit         = (uint8_t)(app_cfg->input_bit_depth > 8);
@@ -788,7 +1150,9 @@ void process_input_buffer(EncChannel* channel) {
 #if FTR_RES_ON_FLY_SAMPLE
         test_update_input_pic_def(app_cfg->processed_frame_count, header_ptr, app_cfg);
 #endif
-        read_input(app_cfg, is_16bit, header_ptr);
+        EbSvtIOFormat rd_original = {0};
+        if (app_cfg->live_red) rd_get(app_cfg, header_ptr, &rd_original);
+        else read_input(app_cfg, is_16bit, header_ptr);
 
         if (header_ptr->n_filled_len) {
             // Update the context parameters
@@ -832,7 +1196,14 @@ void process_input_buffer(EncChannel* channel) {
 #if FTR_MG_SIZE_ON_FLY_SAMPLE
             test_update_mg_size_info(header_ptr->pts, header_ptr);
 #endif
-            retrieve_roi_map_event(app_cfg->roi_map, header_ptr->pts, header_ptr);
+            if (app_cfg->live_red) {
+                LiveRed *d = app_cfg->live_red_state;
+                if (retrieve_roi_map_event(&d->map, header_ptr->pts, header_ptr) != EB_ErrorNone
+                    || d->map.cur_evt != &d->records[header_ptr->pts].event)
+                    rd_fail("ROI delivery");
+            } else {
+                retrieve_roi_map_event(app_cfg->roi_map, header_ptr->pts, header_ptr);
+            }
             AomFilmGrain   grain;
             EbPrivDataNode grain_node = {FILM_GRAIN_EVENT, &grain, sizeof(grain), header_ptr->p_app_private};
             if (app_cfg->fgs_table.head) {
@@ -851,6 +1222,11 @@ void process_input_buffer(EncChannel* channel) {
             // Send the picture
             if (svt_av1_enc_send_picture(component_handle, header_ptr) != EB_ErrorNone) {
                 return_value = APP_ExitConditionFinished;
+            }
+            if (app_cfg->live_red) {
+                LiveRed *d = app_cfg->live_red_state;
+                *(EbSvtIOFormat*)orig_buffer = rd_original;
+                if ((d->ring || app_cfg->processed_frame_count % RD_GOP == 0 || app_cfg->processed_frame_count == (uint64_t)d->n) && !ReleaseSemaphore(d->room,1,NULL)) rd_fail("release frame");
             }
             header_ptr->p_buffer     = orig_buffer;
             header_ptr->n_filled_len = orig_filled_len;
@@ -967,6 +1343,13 @@ static void normal_read_input_frames(EbConfig* app_cfg, uint8_t is_16bit, EbBuff
 
     header_ptr->n_filled_len = 0;
 
+#ifdef DW_MEDIA
+    if (dw_input()) {
+        if (dw_read(input_ptr->luma, input_ptr->cb, input_ptr->cr))
+            header_ptr->n_filled_len = input_padded_width * input_padded_height * 3;
+        return;
+    }
+#endif
     if (app_cfg->y4m_input) {
         /* if input is a y4m file, read next line which contains "FRAME" */
         read_y4m_frame_delimiter(app_cfg->input_file, app_cfg->error_log_file);
@@ -1213,6 +1596,14 @@ void process_output_stream_buffer(EncChannel* channel, EncApp* enc_app, int32_t*
                     finish_u_time);
 
                 // Write Stream Data to file
+#ifdef DW_MEDIA
+                if (dw_mkv()) {
+                    if (header_ptr->n_filled_len && !dw_packet(header_ptr->p_buffer,
+                            header_ptr->n_filled_len, header_ptr->pic_type == EB_AV1_KEY_PICTURE)) {
+                        /* Drain and release the remaining pictures. dw_close reports the failure. */
+                    }
+                } else
+#endif
                 if (stream_file) {
                     if (app_cfg->output_format == OUTPUT_FORMAT_IVF) {
                         if (app_cfg->performance_context.frame_count == 1 && !(flags & EB_BUFFERFLAG_IS_ALT_REF)) {

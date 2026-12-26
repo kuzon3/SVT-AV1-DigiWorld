@@ -545,7 +545,28 @@ static void av1_encode_loop(PictureControlSet* pcs, EncDecContext* ed_ctx, uint3
                                        PLANE_TYPE_UV,
                                        DEFAULT_SHAPE);
 
-            blk_ptr->quant_dc.v[ed_ctx->txb_itr] = svt_aom_quantize_inv_quantize(
+            DwVBoundary boundary;
+            const DwVBoundary *input = NULL;
+            if (pcs->scs->static_config.live_boundary && is_16bit && bit_depth == EB_TEN_BIT &&
+                !pcs->ppcs->is_ref && !blk_ptr->block_mi.skip_mode && pcs->input_frame16bit &&
+                md_ctx->sb_ptr && pcs->scs->sb_size == 64) {
+                const int x = round_origin_x >> 1, y = round_origin_y >> 1;
+                const int xmin = md_ctx->sb_ptr->tile_info.mi_col_start;
+                const int ymin = md_ctx->sb_ptr->tile_info.mi_row_start;
+                const int left = !(x % 32) && x > xmin * 2;
+                const int top  = !(y % 32) && y > ymin * 2;
+                if (left || top) {
+                    const EbPictureBufferDesc *pic = pcs->input_frame16bit;
+                    const DwVBoundary local = {
+                        (const uint16_t *)pic->v_buffer + y * pic->v_stride + x,
+                        (const uint16_t *)pred_samples->v_buffer + pred_cr_offset,
+                        x, y, pic->v_stride, pred_samples->v_stride, left, top, xmin, ymin,
+                        &md_ctx->sb_ptr->relay_warning};
+                    boundary = local;
+                    input = &boundary;
+                }
+            }
+            blk_ptr->quant_dc.v[ed_ctx->txb_itr] = svt_aom_quantize_inv_quantize_with_boundary(
                 pcs,
                 md_ctx,
                 ((int32_t*)transform16bit->v_buffer) + ed_ctx->coded_area_sb_uv,
@@ -562,7 +583,7 @@ static void av1_encode_loop(PictureControlSet* pcs, EncDecContext* ed_ctx, uint3
                 md_ctx->cr_dc_sign_context,
                 blk_ptr->block_mi.mode,
                 md_ctx->full_lambda_md[(bit_depth == EB_TEN_BIT) ? EB_10_BIT_MD : EB_8_BIT_MD],
-                true);
+                true, input);
         }
 
         blk_ptr->u_has_coeff |= (eob[1] > 0) << ed_ctx->txb_itr;

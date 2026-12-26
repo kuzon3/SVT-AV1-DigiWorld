@@ -408,6 +408,26 @@ static void compute_b64_variance(SequenceControlSet* scs, PictureParentControlSe
                                           mean_of32x32_squared_values_blocks[3]) >>
         2;
 
+    if (pcs->dark_luma) {
+        // 5fish luminance signal: retain just the four lowest 16x16 means.
+        uint64_t low[4] = {UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX};
+        for (int i = 0; i < 16; ++i) {
+            const uint64_t value = mean_of_16x16_blocks[i];
+            if (value < low[3]) {
+                int j = 3;
+                while (j > 0 && value < low[j - 1]) {
+                    low[j] = low[j - 1];
+                    --j;
+                }
+                low[j] = value;
+            }
+        }
+        pcs->dark_luma[b64_idx] = (double)(low[0] + low[1] + low[2] + low[3]) / (4 << (VARIANCE_PRECISION / 2));
+        if (pcs->protection_mean_q8) {
+            pcs->protection_mean_q8[b64_idx] = (uint16_t)mean_of_64x64_blocks;
+        }
+    }
+
     uint16_t*  sb_var        = pcs->variance[b64_idx];
     const bool sub_variances = scs->allintra || scs->static_config.aq_mode == 1 || scs->static_config.variance_octile;
     // RTC CBR rate control estimates key frames from the 8x8 variances (rc_rtc_cbr.c)

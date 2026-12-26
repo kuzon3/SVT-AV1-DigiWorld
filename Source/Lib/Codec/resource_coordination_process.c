@@ -840,6 +840,49 @@ static void update_mg_size_info(ResourceCoordinationContext* ctx, EbBufferHeader
     }
 }
 
+// Private single-channel study. The coordination thread receives exactly one
+// live event per display index. Build the shade event before exposing it to PCS.
+static void live_combine(EncodeContext *ctx, const SvtAv1RoiMapEvt *red) {
+    const uint64_t i=red->start_picture_number;
+    if(!red->live_decide || i>=ctx->shade_frames) return;
+    SvtAv1RoiMapEvt *dst=&ctx->shade_events[i];
+    if(dst->live_decide) return; // duplicate overlay reuses the same immutable event
+    dst->live_decide=red->live_decide;
+    dst->live_group=red->live_group;
+    dst->live_active=red->live_active;
+    const uint8_t *fixed=i<ctx->static_frames ? ctx->static_map+510*i : NULL;
+    // Static cells already have a Q-index ceiling of eight. Everywhere else,
+    // use the strongest of the local offsets. Never sum two discounts.
+    int present[4]={0};
+    const int16_t qp[4]={0,-12,-16,-24};
+    for(int j=0;j<510;++j) {
+        int s=dst->seg_qp[dst->b64_seg_map[j]];
+        int r=red->seg_qp[red->b64_seg_map[j]];
+        int q=fixed && fixed[j] ? 0 : r<s?r:s;
+        uint8_t rank=(uint8_t)(q==-24?3:q==-16?2:q==-12?1:0);
+        dst->b64_seg_map[j]=rank;
+        present[rank]=1;
+    }
+    uint8_t ids[4]={0};
+    int count=0;
+    memset(dst->seg_qp,0,sizeof(dst->seg_qp));
+    for(int j=0;j<4;++j) if(present[j]) {
+        ids[j]=(uint8_t)count;
+        dst->seg_qp[count++]=qp[j];
+    }
+    dst->max_seg_id=(int8_t)(count-1);
+    char proof[511];
+    for(int j=0;j<510;++j) {
+        uint8_t id=ids[dst->b64_seg_map[j]];
+        dst->b64_seg_map[j]=id;
+        if(red->live_audit) proof[j]=(char)('A'-dst->seg_qp[id]);
+    }
+    if(red->live_audit) {
+        proof[510]=0;
+        fprintf(stderr,"MIX,%u,%s\n",(unsigned)i,proof);
+    }
+}
+
 static void update_roi_map_event(EbBufferHeaderType* input_ptr, SequenceControlSet* scs) {
     EbPrivDataNode* node = (EbPrivDataNode*)input_ptr->p_app_private;
     while (node) {
@@ -847,6 +890,7 @@ static void update_roi_map_event(EbBufferHeaderType* input_ptr, SequenceControlS
             svt_aom_assert_err(node->size == sizeof(SvtAv1RoiMapEvt*) && node->data,
                                "invalid private data of type ROI_MAP_EVENT");
             scs->enc_ctx->roi_map_evt = (SvtAv1RoiMapEvt*)node->data;
+            live_combine(scs->enc_ctx,scs->enc_ctx->roi_map_evt);
         }
         node = node->next;
     }
@@ -942,7 +986,8 @@ static void update_frame_event(PictureParentControlSet* pcs, uint64_t pic_num) {
     // update current picture scaling event
     pcs->resize_evt = scs->enc_ctx->resize_evt;
     if (scs->static_config.enable_roi_map) {
-        pcs->roi_map_evt = scs->enc_ctx->roi_map_evt;
+        EncodeContext *ctx = scs->enc_ctx;
+        pcs->roi_map_evt = pic_num < ctx->shade_frames ? &ctx->shade_events[pic_num] : ctx->roi_map_evt;
     }
 }
 

@@ -216,6 +216,17 @@ typedef struct SvtAv1SFramePositions {
 #define SVT_AV1_FD_USER_CHROMA_QM_MIN (1 << 6) // min_chroma_qm_level
 #define SVT_AV1_FD_USER_CHROMA_QM_MAX (1 << 7) // max_chroma_qm_level
 
+// DigiWorld uses the parser to distinguish explicit zeroes from inherited defaults.
+#define SVT_AV1_TUNE_ANIMATION 6
+#define SVT_AV1_USER_LUMA           (1u << 0)
+#define SVT_AV1_USER_STRENGTH       (1u << 1)
+#define SVT_AV1_USER_SELECTIVE      (1u << 2)
+#define SVT_AV1_USER_BUDGET         (1u << 3)
+#define SVT_AV1_USER_TEMPORAL       (1u << 4)
+#define SVT_AV1_USER_BOUNDARY       (1u << 5)
+#define SVT_AV1_USER_CHROMA_OFFSETS (1u << 6)
+#define SVT_AV1_USER_HALF_CHROMA    (1u << 7)
+
 typedef struct EbSvtAv1EncConfiguration {
     /**
      * @brief Encoder preset used.
@@ -238,14 +249,14 @@ typedef struct EbSvtAv1EncConfiguration {
     /* The intra period defines the interval of frames after which you insert an
      * Intra refresh. It is strongly recommended to set the value to multiple of
      * 2^(hierarchical_levels), subtracting one if using open GOP (intra_refresh_type == 1).
-     * For instance, to get a 5-second GOP (default being >=5 seconds)
+     * For instance, to get a 5-second GOP
      * with hierarchical_levels = 3 and open GOP you could use 319, 279, 159
      * for 60, 50, or 30 respectively.
      *
      * -1 = no intra update.
      * -2 = auto.
      *
-     * Default is -2. */
+     * Default is 160 (161 frames between keyframes). */
     int32_t intra_period_length;
 
     /* Random access.
@@ -660,7 +671,7 @@ typedef struct EbSvtAv1EncConfiguration {
 
     bool enable_overlays;
     /**
-     * @brief Tune for a particular metric; 0: VQ, 1: PSNR, 2: SSIM, 3: IQ (Image Quality), 4: MS-SSIM, 5: VMAF.
+     * @brief Tune for a particular metric; 0: VQ, 1: PSNR, 2: SSIM, 3: IQ (Image Quality), 4: MS-SSIM, 5: VMAF, 6: Animation.
      *
      * Default is 1.
      */
@@ -1115,6 +1126,32 @@ typedef struct EbSvtAv1EncConfiguration {
      */
     bool sb_rate_control;
 
+    /** Select tiles by source dimensions if both tile counts are DEFAULT. Off by default. */
+    bool auto_tiling;
+
+    /** Protect dark regions during TPL superblock quantization. Off by default. */
+    bool luminance_protection;
+
+    /** Fraction of the luminance adjustment in log-beta space, 1..100. */
+    uint8_t luminance_strength;
+
+    /** Fade the enabled TPL adjustment as mean superblock luma rises. */
+    bool luminance_selective;
+
+    /** Limit predicted extra superblock rate per TPL picture, percent. Zero disables the limit. */
+    uint8_t luminance_budget;
+
+    /** Temporal luminance policy. 0 keeps the fixed budget, 1 Guarded, 2 Balanced. */
+    uint8_t luminance_temporal;
+    uint8_t static_background; // 0 disabled, 1 reserved (warns and uses 2), 2 Uniform, 3 Refined Large, 4 Large (uncapped)
+    uint8_t shade_boost; // 0 inherit, 1 Selective, 2 Full. Uses shade.bin when effective.
+    uint8_t live_roi; // The application supplies per-frame Live ROI events.
+
+    uint8_t live_boundary; // Focus + Relay V boundary correction for single-pass 10-bit CRF/CQP.
+
+    uint8_t animation_user_opts; // SVT_AV1_USER_* bits. Set automatically by the parameter parser.
+    bool    half_chroma; // Conditional -12 chroma offsets on supported ROI input.
+
     // clang-format off
     /* Add 128 Byte Padding to Struct to avoid changing the size of the public configuration struct */
     uint8_t padding[128
@@ -1129,6 +1166,18 @@ typedef struct EbSvtAv1EncConfiguration {
         - sizeof(uint8_t) // fast_decode_user_opts
         - sizeof(uint8_t) // roi_map_block_size
         - sizeof(bool) // sb_rate_control
+        - sizeof(bool) // auto_tiling
+        - sizeof(bool) // luminance_protection
+        - sizeof(uint8_t) // luminance_strength
+        - sizeof(bool) // luminance_selective
+        - sizeof(uint8_t) // luminance_budget
+        - sizeof(uint8_t) // luminance_temporal
+        - sizeof(uint8_t) // static_background
+        - sizeof(uint8_t) // shade_boost
+        - sizeof(uint8_t) // live_roi
+        - sizeof(uint8_t) // live_boundary
+        - sizeof(uint8_t) // animation_user_opts
+        - sizeof(bool) // half_chroma
     ];
     // clang-format on
 } EbSvtAv1EncConfiguration;

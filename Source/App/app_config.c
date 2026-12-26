@@ -22,6 +22,10 @@
 
 #include "EbSvtAv1Metadata.h"
 #include "app_config.h"
+#ifdef DW_MEDIA
+#include "dw_media.h"
+#endif
+#include "digiworld_version.h"
 #include "app_context.h"
 #include "app_input_y4m.h"
 #ifdef _WIN32
@@ -134,6 +138,16 @@
 #define RECODE_LOOP_TOKEN "--recode-loop"
 #define TILE_ROW_TOKEN "--tile-rows"
 #define TILE_COL_TOKEN "--tile-columns"
+#define AUTO_TILING_TOKEN "--auto-tiling"
+#define LUMINANCE_PROTECTION_TOKEN "--luminance-protection"
+#define LUMINANCE_STRENGTH_TOKEN "--luminance-strength"
+#define LUMINANCE_SELECTIVE_TOKEN "--luminance-selective"
+#define LUMINANCE_BUDGET_TOKEN "--luminance-budget"
+#define HALF_CHROMA_TOKEN "--half-chroma"
+#define LIVE_BOUNDARY_TOKEN "--live-boundary"
+#define LUMINANCE_TEMPORAL_TOKEN "--luminance-temporal"
+#define STATIC_BACKGROUND_TOKEN "--static-background"
+#define SHADE_BOOST_TOKEN "--shade-boost"
 
 #define SCENE_CHANGE_DETECTION_TOKEN "--scd"
 #define INJECTOR_TOKEN "--inj" // no Eval
@@ -393,6 +407,15 @@ static EbErrorType set_cfg_input_file(EbConfig* cfg, const char* token, const ch
 #endif
     }
 
+#ifdef DW_MEDIA
+    if (dw_input()) {
+        if (cfg->input_file != stdin) fclose(cfg->input_file);
+        cfg->input_file = stdin;
+        cfg->input_file_is_fifo = true;
+        cfg->y4m_input = true;
+        return EB_ErrorNone;
+    }
+#endif
     cfg->y4m_input = check_if_y4m(cfg);
     return EB_ErrorNone;
 }
@@ -453,6 +476,11 @@ static EbErrorType set_cfg_stat_file(EbConfig* cfg, const char* token, const cha
 }
 
 static EbErrorType set_cfg_roi_map_file(EbConfig* cfg, const char* token, const char* value) {
+    if (!strcmp(value,"@sustained") || !strcmp(value,"@audit")) {
+        cfg->live_red = !strcmp(value,"@audit") ? 2 : 1;
+        cfg->mmap.allow = false;
+        return EB_ErrorNone;
+    }
     return open_file(&cfg->roi_map_file, token, value, "r");
 }
 #if CONFIG_ENABLE_FILM_GRAIN
@@ -746,16 +774,16 @@ ConfigDescription config_entry_options[] = {
     {HELP_TOKEN, "Shows the command line options currently available"},
     {COLORH_TOKEN, "Extra help for adding AV1 metadata to the bitstream"},
     {VERSION_TOKEN, "Shows the version of the library that's linked to the library"},
-    {INPUT_FILE_TOKEN, "Input raw video (y4m and yuv) file path, use `stdin` or `-` to read from pipe"},
-    {INPUT_FILE_LONG_TOKEN, "Input raw video (y4m and yuv) file path, use `stdin` or `-` to read from pipe"},
+    {INPUT_FILE_TOKEN, "Input file path. Use stdin or - for a Y4M or raw pipe"},
+    {INPUT_FILE_LONG_TOKEN, "Input file path. Use stdin or - for a Y4M or raw pipe"},
     {ALLOW_MMAP_FILE_TOKEN, "Allow memory mapping for regular input file. Performance is platform dependent"},
 
     {OUTPUT_BITSTREAM_TOKEN,
      "Output compressed file path, use `stdout` or `-` to write to pipe. "
-     "Format is auto-detected from extension (.ivf or .obu), default is IVF"},
+     "Format by extension, default IVF (see native media help for MKV)"},
     {OUTPUT_BITSTREAM_LONG_TOKEN,
      "Output compressed file path, use `stdout` or `-` to write to pipe. "
-     "Format is auto-detected from extension (.ivf or .obu), default is IVF"},
+     "Format by extension, default IVF (see native media help for MKV)"},
 
     {OUTPUT_FORMAT_IVF_TOKEN, "Output bitstream in IVF container format (default)"},
     {OUTPUT_FORMAT_OBU_TOKEN, "Output bitstream as raw OBU (Open Bitstream Units) without IVF container"},
@@ -922,7 +950,7 @@ ConfigDescription config_entry_rc[] = {
     {MIN_CHROMA_QM_LEVEL_TOKEN, "Min chroma quant matrix flatness, default is 8 [0-15]"},
     {MAX_CHROMA_QM_LEVEL_TOKEN, "Max chroma quant matrix flatness, default is 15 [0-15]"},
 #endif
-    {ROI_MAP_FILE_TOKEN, "Enable Region Of Interest and specify a picture based QP Offset map file, default is off"},
+    {ROI_MAP_FILE_TOKEN, "External ROI file, @sustained for Live or @audit to also record the map. An external file replaces automatic Live"},
     {ROI_MAP_BLOCK_SIZE_TOKEN, "ROI QP offset map block size [16 or 64], default is 64"},
     // TF Strength
     {TF_STRENGTH_FILTER_TOKEN, "Adjust temporal filtering strength, default is 3 [0-4]"},
@@ -947,7 +975,7 @@ ConfigDescription config_entry_2p[] = {
 
 ConfigDescription config_entry_intra_refresh[] = {
     {KEYINT_TOKEN,
-     "GOP size (frames), default is -2 [-2: ~5 seconds, -1: \"infinite\" and only applicable for "
+     "GOP size (frames), default is 161 [-2: ~5 seconds, -1: \"infinite\" and only applicable for "
      "CRF, 0: same as -1]"},
     {INTRA_REFRESH_TYPE_TOKEN, "Intra refresh type, default is 2 [1: FWD Frame (Open GOP), 2: KEY Frame (Closed GOP)]"},
     {SCENE_CHANGE_DETECTION_TOKEN, "Scene change detection control, default is 0 [0-1]"},
@@ -974,6 +1002,16 @@ ConfigDescription config_entry_intra_refresh[] = {
 ConfigDescription config_entry_specific[] = {
     {TILE_ROW_TOKEN, "Number of tile rows to use, `TileRow == log2(x)`, default is 0 [0-6]"},
     {TILE_COL_TOKEN, "Number of tile columns to use, `TileCol == log2(x)`, default is 0 [0-4]"},
+    {AUTO_TILING_TOKEN, "Select tiles by resolution unless rows or columns are specified, default is 0 [0-1]"},
+    {LUMINANCE_PROTECTION_TOKEN, "Protect darker regions in TPL superblock quantization, default is 0 [0-1]"},
+    {LUMINANCE_STRENGTH_TOKEN, "Strength of enabled luminance protection in percent, default is 100 [1-100]"},
+    {LUMINANCE_SELECTIVE_TOKEN, "Fade enabled luminance protection from mean Y 48 to 128, default is 0 [0-1]"},
+    {LUMINANCE_BUDGET_TOKEN, "Estimated extra rate allowed per protected frame in percent, 0 disables the limit [0-100]"},
+    {HALF_CHROMA_TOKEN, "Conditional -12 chroma offsets [0-1], on by default with Animation Live. Requires P6 and 64-pixel Live/ROI"},
+    {LIVE_BOUNDARY_TOKEN, "Focus + Relay V edge protection [0-1], on by default for 10-bit single-pass Animation CRF/CQP"},
+    {LUMINANCE_TEMPORAL_TOKEN, "Selective budget policy, 0 fixed (default), 1 Guarded, 2 Balanced"},
+    {STATIC_BACKGROUND_TOKEN, "0 disabled (default), 1 reserved (warns and uses 2), 2 Uniform, 3 Refined Large, 4 Large (ignores --mbr). 3/4 use a static map"},
+    {SHADE_BOOST_TOKEN, "0 no override (default), 1 Selective, 2 Full. Static 0 off, 2/3 Selective, 4 Full. Uses a shade map when active"},
 
     // DLF
     {LOOP_FILTER_ENABLE, "Deblocking loop filter control, default is 1 [0-2]"},
@@ -997,7 +1035,7 @@ ConfigDescription config_entry_specific[] = {
     // --- end: ALTREF_FILTERING_SUPPORT
     {TUNE_TOKEN,
      "Optimize the encoding process for different desired outcomes [0 = VQ, 1 = PSNR, 2 = SSIM, 3 = IQ (Image "
-     "Quality), 4 = MS_SSIM (MS_SSIM and SSIMULACRA2 optimized mode), 5 = VMAF], default is 1 [0-5]"},
+     "Quality), 4 = MS_SSIM (MS_SSIM and SSIMULACRA2 optimized mode), 5 = VMAF, 6 = Animation], default is 1 [0-6]. Animation uses Guarded luminance and automatic Live on compatible P6 1080p10 Y4M input"},
     // MD Parameters
     {SCREEN_CONTENT_TOKEN,
      "Set screen content detection level, default is 2 [0: off, 1: on, 2: content adaptive, 3: content adaptive "
@@ -1221,6 +1259,16 @@ ConfigEntry config_entry[] = {
     // AV1 Specific Options
     {TILE_ROW_TOKEN, "TileRow", set_cfg_generic_token},
     {TILE_COL_TOKEN, "TileCol", set_cfg_generic_token},
+    {AUTO_TILING_TOKEN, "AutoTiling", set_cfg_generic_token},
+    {LUMINANCE_PROTECTION_TOKEN, "LuminanceProtection", set_cfg_generic_token},
+    {LUMINANCE_STRENGTH_TOKEN, "LuminanceStrength", set_cfg_generic_token},
+    {LUMINANCE_SELECTIVE_TOKEN, "LuminanceSelective", set_cfg_generic_token},
+    {LUMINANCE_BUDGET_TOKEN, "LuminanceBudget", set_cfg_generic_token},
+    {HALF_CHROMA_TOKEN, "HalfChroma", set_cfg_generic_token},
+    {LIVE_BOUNDARY_TOKEN, "LiveBoundary", set_cfg_generic_token},
+    {LUMINANCE_TEMPORAL_TOKEN, "LuminanceTemporal", set_cfg_generic_token},
+    {STATIC_BACKGROUND_TOKEN, "StaticBackground", set_cfg_generic_token},
+    {SHADE_BOOST_TOKEN, "ShadeBoost", set_cfg_generic_token},
     {LOOP_FILTER_ENABLE, "LoopFilterEnable", set_cfg_generic_token},
     {CDEF_ENABLE_TOKEN, "CDEFLevel", set_cdef_enable},
     {ENABLE_RESTORATION_TOKEN, "EnableRestoration", set_cfg_generic_token},
@@ -1840,7 +1888,7 @@ int get_version(int argc, char* const argv[]) {
     if (find_token(argc, argv, VERSION_TOKEN, NULL)) {
         return 0;
     }
-    printf("SVT-AV1 %s (" BUILD_TYPE_STRING ")\n", svt_av1_get_version());
+    printf(DIGIWORLD_BANNER " (" BUILD_TYPE_STRING ")\n");
     return 1;
 #undef BUILD_TYPE_STRING
 }
@@ -1852,7 +1900,7 @@ uint32_t get_help(int32_t argc, char* const argv[]) {
     }
 
     printf(
-        "Usage: SvtAv1EncApp <options> <-b dst_filename> -i src_filename\n"
+        DIGIWORLD_BANNER "\nUsage: " DIGIWORLD_NAME " <options> <-b dst_filename> -i src_filename\n"
         "\n"
         "Examples:\n"
         "Multi-pass encode (VBR):\n"
@@ -2408,6 +2456,13 @@ EbErrorType read_command_line(int32_t argc, char* const argv[], EncChannel* chan
         return_error          = (EbErrorType)(return_error & channel->return_error);
     }
 
+    // Resolve the reserved slot before the media reader starts its source scan.
+    if (channel->app_cfg->config.static_background == 1) {
+        fprintf(stderr, "[SVT-Warning]: The --static-background 1 slot is reserved and has no implementation. "
+                        "Defaulting to --static-background 2 (Uniform).\n");
+        channel->app_cfg->config.static_background = 2;
+    }
+
     // Handle --ivf and --obu flags (argumentless, override auto-detection from extension)
     for (int32_t i = 0; i < argc; ++i) {
         if (cmd_copy[i] && !strcmp(argv[i], OUTPUT_FORMAT_IVF_TOKEN)) {
@@ -2424,7 +2479,11 @@ EbErrorType read_command_line(int32_t argc, char* const argv[], EncChannel* chan
     /********************** overriding config file and command line inputs    **************************/
     /***************************************************************************************************/
     if (channel->app_cfg->y4m_input == true) {
-        int32_t ret_y4m = read_y4m_header(channel->app_cfg);
+        int32_t ret_y4m =
+#ifdef DW_MEDIA
+            dw_input() ? dw_probe(channel->app_cfg) :
+#endif
+            read_y4m_header(channel->app_cfg);
         if (ret_y4m == EB_ErrorBadParameter) {
             fprintf(stderr, "Error found when reading the y4m file parameters.\n");
             free(config_strings);

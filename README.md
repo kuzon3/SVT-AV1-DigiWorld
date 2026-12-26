@@ -1,35 +1,60 @@
 # SVT-AV1-DigiWorld
 
-**The public repository currently contains the source code for the official SVT-AV1 build.** We’ll upload the DigiWorld source code when it’s ready. The features and benchmarks below describe our local development build.
+**Development build v4.3.1-16-animation-dev** · Windows x64 · AVX2 · CPU encoding
 
-**Development build v4.3.1-16** · Windows x64 · AVX2 · CPU encoding
+DigiWorld is an experimental [SVT-AV1](https://github.com/AOMediaCodec/SVT-AV1/tree/997cac9ccb55ca91e763019df61d89e5981a490e) fork for anime and other things. Animation protects dark outlines, faint shading and still backgrounds. When bright red effects expose block edges, it checks whether a local correction will make the neighboring edges worse.
 
-DigiWorld is an experimental [SVT-AV1](https://github.com/AOMediaCodec/SVT-AV1/tree/997cac9ccb55ca91e763019df61d89e5981a490e) fork for anime. It gives the encoder more room to preserve dark outlines, subtle shading and still backgrounds. During bright red effects, it can correct abrupt color changes along block edges while checking what the correction would do to neighboring blocks.
+**Animation is available in the development build.** One command can read a compatible MKV or MP4, encode 10-bit AV1 and write an MKV with the original audio, subtitles and chapters. The application uses four FFmpeg DLLs alongside the executable. It runs without Python, batch launchers, an installed FFmpeg command or a dedicated GPU.
 
-The reviewed profile uses **one CRF encoding pass** at preset 6. Static and shading modes add a source scan. The profile targets limited-range 1920×1080 SDR video and feeds the encoder 10-bit 4:2:0. It produces silent video.
+**Full-episode support is still planned for release.** One complete episode passed 29 technical checks. Visual review, a matched stock comparison and validation on a second episode remain open.
 
-**Full-episode support is planned.** We’ve tested short clips so far. The first full-episode test will use the Animation tune and single-pass CRF.
+[Getting started](#getting-started) · [Tunes](#tune-roadmap) · [Episode test](#first-episode-test) · [Roadmap](#standalone-roadmap) · [Feature history](#all-16-changes) · [Controls](#controls) · [Benchmarks](#anime-benchmarks) · [Boundary test](#boundary-protection-experiment) · [Credits](#credits)
 
-[Tune roadmap](#tune-roadmap) · [Standalone roadmap](#standalone-roadmap) · [All 16 changes](#all-16-changes) · [Controls](#controls) · [Anime benchmarks](#anime-benchmarks) · [Boundary experiment](#boundary-protection-experiment) · [Credits](#credits)
+## Getting started
+
+See the [Windows build guide](BUILD-DigiWorld.md) for the source dependencies and build steps. Run the example from the output directory with the four DLLs beside the executable.
+
+```bat
+SVT-AV1-DigiWorld.exe -i "input.mkv" -b "animation.mkv" --tune 6 --preset 6 --crf 28.5 --rc 0 --passes 1 --keyint 161 --static-background 3 --lp 1 --progress 2
+```
+
+Use a new output filename. This is the first episode configuration. Static mode 3 is optional. Omit it for the default with static protection disabled. The encoder displays average encoding FPS with `--progress 2`. The direct reader scans the source once for timestamps and optional maps, then decodes it again during **one AV1 encoding pass**. Leave the input available until the output closes.
+
+- **Input** · Tested on local progressive SDR H.264 4:2:0 in MKV and MP4. The full Animation workflow targets limited-range 1920×1080 and 10-bit 4:2:0 encoder input. The reader assumes limited range if the range tag is absent. The native static and shade scanner requires 1080p. Raw and pipe workflows can still require external maps.
+- **Output** · MKV keeps source presentation timestamps at millisecond resolution. Compatible tracks, languages, default and forced flags, chapters and supported attachments can be copied. Incompatible tracks can stop the job. IVF remains available for video only.
+- **Stream selection** · Use `--video-stream N`, `--audio-stream N` or `--subtitle-stream N` with an absolute zero-based input stream index. By default the reader chooses the default video or first regular video and attempts to copy all audio and subtitle streams. Use `--video-only` to omit other tracks and chapters. Frame-limited MKV tests with media input require this option.
 
 ## Tune roadmap
 
-Revision 16 accepts `--tune` values 0 through 5. The following tune numbers are reserved for development. They are independent of speed presets.
+- **`--tune 6` · Animation** enables selective luminance protection at strength 25, a 3% estimated budget and Guarded temporal balancing with Safeguard. Eligible 10-bit encodes enable Focus and Relay. The preset 6 Full Luma path remains active under its existing CDEF conditions.
+- **`--tune 7` · Live Action** is reserved and not yet implemented.
+- **`--tune 8` · VHS** is reserved and not yet implemented.
 
-- **`--tune 6` · Animation** is planned. Full Luma, Fast Live, red-effect detection, temporal offsets and Sustained will be built in. Focus and Relay will default on with manual overrides. Half Chroma will have a manual control.
-- **`--tune 7` · Live Action** is not yet implemented.
-- **`--tune 8` · VHS** is not yet implemented.
+Tune, preset and CRF are independent. The default tune is still 1. Animation accepts single-pass lossy CRF or CQP. Explicit settings take priority over inherited options. Automatic Live detection, red-effect offsets, Sustained and conditional Half Chroma depend on compatible input and settings. For the tested path use the example above with random access, closed keyframes every 161 frames, AQ 2, no skipping, no resizing and no super-resolution. Watch the log for fallback messages.
 
-Explicit settings will take priority over tune defaults, followed by the encoder defaults. The plan retains manual controls for tiling, luminance protection, static backgrounds, shade strength and V coefficient retries. The existing eligibility, seam and contour checks stay active for retries.
+## First episode test
+
+**One Windows x64 PC · 32 GiB installed · CPU only** · The local development build processed a 26-minute 1080p H.264 source at 24000/1001 fps. We used the command above with reduced parallelism for a repeatable memory test.
+
+| Measurement | Result |
+| --- | --- |
+| Frames and keyframes | 37,512 displayed frames · 233 keyframes |
+| Source scan | 2 min 24 s |
+| Total job | 41 min 55 s |
+| Throughput | 15.82 FPS during encoding · 14.91 FPS including scan |
+| Peak memory | 2.14 GiB working set · 2.16 GiB private commit |
+| MKV size | 4.68 GiB H.264 source → 1,000.38 MiB AV1 output |
+
+FFprobe confirmed matching presentation times across both full decodes, five chapters and 161-frame keyframe spacing. The muxer filled missing timestamps in grouped 48 kHz TrueHD packets from the last explicit timestamp and the audio sample count. Compressed packet hashes matched for both audio and both PGS subtitle tracks. FFmpeg also produced matching decoded PCM hashes. The MKV duration field was 1 ms longer. mpv opened the result and completed three seeks using null audio and video outputs.
+
+An external research watchdog collected 10,030 memory samples. No safety threshold triggered. The working set and private commit overlap. They should not be added together. The watchdog is separate from the encoder. This test measures source-to-output size and one machine’s performance. It does not establish savings against stock AV1 or compatibility with smaller PCs.
 
 ## Standalone roadmap
 
-**Planned workflow** · Open a video, select a tune and write a finished MKV with one command. Revision 16 currently accepts prepared Y4M or raw YUV and writes video-only IVF. Direct container input and MKV output are planned.
-
-- **One executable** · Integrate profile selection and automatic static and shade map preparation with the existing Live detector in the Windows encoder and any bundled DLLs. Test on a clean installation without Python, batch launchers or separately installed FFmpeg tools.
-- **Video input** · Use FFmpeg libraries to decode MKV and MP4 first, then test MOV, AVI, WebM, TS and M2TS. Keep raw YUV, Y4M and standard input available. Check frame order, timestamps and color information against the existing decode path.
-- **Container output** · Write AV1 directly to MKV without an intermediate IVF file. Keep IVF available and evaluate MP4 separately. Let users select compatible audio and subtitle tracks for copying, or choose video only. Preserve chapters, languages, track flags, supported attachments and DigiWorld encoder tags. Warn about incompatible tracks before encoding.
-- **Full-episode support (planned)** · Test a short file with multiple tracks first, then encode a complete episode with Animation and single-pass CRF. Verify frame count, audio sync, seeking and memory use. Compare file size with stock, inspect gradients and action scenes, and rerun any failed checks.
+- **Planned development · Recover preset 6 (Medium) encoding FPS.** Our goal is to match stock SVT-AV1 speed while preserving the approved Animation quality improvements. We’ll compare both encoders at the same settings and report encoding FPS separately from total time, including the source scan.
+- Reduce duplicate map storage and decoded frame buffering. Recycle rows only after the last reader finishes. Test ordinary 8 GiB and 16 GiB PCs and a clean Windows installation.
+- Investigate overlapping CPU decoding and analysis with encoding. GPU work is paused. Any future acceleration must reproduce CPU bytes and scores exactly.
+- Validate another full episode, playback on real devices, visual quality and matched stock size. Expand codec and container coverage separately. MP4 output, HEVC input and HDR handling remain outside the tested workflow.
 
 ## All 16 changes
 
@@ -50,15 +75,15 @@ The first three version numbers follow the upstream line. The suffix counts acce
 | 11 | Sustained Half Chroma | Uses the configured −12 chroma offsets on active pictures and holds them across groups with at least half their frames active. |
 | 12 | Live detection | Detects moving red ridges, checks local brightness edges and protects a detected cell at −24 and the same location in adjacent frames at −12. Overlapping local offsets use the stronger adjustment. Static cells take precedence. |
 | 13 | Native scanner | An AVX2 helper classifies 16×16 source regions and tracks persistence for static and shade maps. |
-| 14 | Versioned metadata | Shows the fork identity in the CLI. The separate revision 16 muxer adds the MKV encoder tag, track title and encoded-by field. Raw IVF carries no MKV tags. |
+| 14 | Versioned metadata | Shows the fork identity in the CLI. The native MKV writer records the version in the video encoder tag and container encoded-by field. Raw IVF carries no MKV tags. |
 | 15 | Focus | Tries a small change to a red-difference (V/Cr) transform coefficient. It checks the incoming seam and protects outgoing edges in areas with high intra coding density. |
 | 16 | Relay | Rejects risky Focus corrections and passes a warning to adjacent blocks inside the same tile to limit propagation. |
 
 ## Controls
 
-These controls describe the DigiWorld development build.
+Defaults below apply before Animation or a static profile selects its own settings.
 
-| Option | Raw default | Use |
+| Option | Base default | Use |
 | --- | --- | --- |
 | `--auto-tiling` | 0 | 1 selects a layout at the 1920 and 3840 long-side thresholds. |
 | `--keyint` | 161 | The Live detector requires 161. |
@@ -67,17 +92,20 @@ These controls describe the DigiWorld development build.
 | `--luminance-selective` | 0 | 1 enables the brightness fade. |
 | `--luminance-budget` | 0 | Estimated extra rate in percent. The profile uses 3. This does not cap file size. |
 | `--luminance-temporal` | 0 | 0 fixed, 1 Guarded with Safeguard, 2 Balanced. Adaptive modes require selective protection and a positive budget. |
-| `--static-background` | 0 | 0 off, 1 reserved, 2 Uniform, 3 Refined Large, 4 Large. Mode 4 clears `--mbr`. |
+| `--static-background` | 0 | 0 off, 1 reserved (warns and uses 2), 2 Uniform, 3 Refined Large, 4 Large. Mode 4 clears `--mbr`. |
 | `--shade-boost` | 0 | 0 inherits the static mode, 1 selects qualifying intervals, 2 evaluates every interval. |
-| `--live-boundary` | 0 | 1 enables Focus and Relay together on eligible non-reference 10-bit transforms. |
+| `--half-chroma` | Automatic | Animation Live uses conditional −12 chroma offsets. Set 0 to disable them or 1 with compatible preset 6 Live or 64-pixel ROI input. Use explicit chroma offsets separately. |
+| `--live-boundary` | 0 | 1 enables Focus and Relay together on eligible non-reference 10-bit transforms. Animation enables them by default on 10-bit input. |
 
-All active static modes apply selective luminance at strength 25, budget 3 and Guarded temporal balancing. Modes 2 and 3 inherit selective shading. Mode 4 inherits full shading. Revision 16 uses prepared maps for shading and static modes 3 and 4. Scanner memory use grows with the frame count.
+**Reserved mode** · Selecting `--static-background 1` prints a warning before the source scan and continues with `--static-background 2` (Uniform). Slot 1 has no implementation of its own. Omitting the option still selects mode 0 (off).
 
-Full Luma runs under the preset and CDEF conditions above. Live uses `--roi-map-file @sustained` with preset 6, tune 1, 64-pixel ROI cells, the −12 keyframe and layer chroma offsets, an explicit frame count and the reviewed Y4M format. `@audit` additionally writes the live map. These are special values of an existing option. The reviewed profile combines these settings at CRF 28.5 using tune 1.
+Static modes use selective luminance at strength 25, budget 3 and Guarded temporal balancing. Animation honors explicit overrides. Modes 2 and 3 inherit Selective Shade, and mode 4 inherits Full Shade. The integrated reader prepares the maps in memory. An external ROI replaces automatic Live.
 
 ## Anime benchmarks
 
-**Stock SVT-AV1 → DigiWorld v4.3.1-16** · Five complete 1080p anime clips · 4,293 frames per encoder
+**Stock SVT-AV1 → frozen DigiWorld v4.3.1-16** · Five complete 1080p anime clips · 4,293 frames per encoder
+
+These scores come from the frozen tune 1 recipe. Eight controlled LP 1 comparisons matched the equivalent Animation encodes byte for byte. The episode above used different settings, including static mode 3.
 
 Across all frames, mean VMAF went from **96.4097 to 96.4309** and mean CAMBI went from **0.97072 to 0.96660**. The combined IVF size rose **1.98%**. Every clip stayed within the project’s 3% allowance. Intense action had the largest increase at +2.80%.
 
@@ -132,9 +160,11 @@ We compared boundary protection off, Focus alone and Focus with Relay on **3,356
 
 Relay retained all 82 frame wins from Focus on the jump measure. Y and U samples matched the disabled control and no frame had a higher CAMBI banding score. The largest size increase over disabled was 0.001734%. The project's 3% file-size allowance is a validation threshold.
 
-**Trade-offs.** Relay had 21 more severe V errors than Focus despite lower total V squared error. Thirteen frames had more jumps than disabled and the net contour count rose by 36 sites. The jump test covers source-smooth 64×64 seams in the first 1,024 rows. Severe errors count full-frame V samples at least 16 levels from the 10-bit source. These results apply to the two clips and settings above.
+**Trade-offs** · Relay had 21 more severe V errors than Focus despite lower total V squared error. Thirteen frames had more jumps than disabled and the net contour count rose by 36 sites. The jump test covers source-smooth 64×64 seams in the first 1,024 rows. Severe errors count full-frame V samples at least 16 levels from the 10-bit source. These results apply to the two clips and settings above.
 
 ## Credits
+
+- [FFmpeg contributors](https://github.com/FFmpeg/FFmpeg/tree/74e4393595cf2b5857f0da925c4e0dd74ea306e5) provide the shared libraries for demuxing, H.264 decoding, pixel conversion and Matroska output. DigiWorld integrates the libraries with its own timing, track selection, map preparation and muxing code. The SDK build uses [zlib](https://github.com/madler/zlib/tree/v1.3.1) for compressed Matroska data. No external dependency source or binaries are bundled in the fork changes.
 
 - [Alliance for Open Media and SVT-AV1 contributors](https://github.com/AOMediaCodec/SVT-AV1/tree/997cac9ccb55ca91e763019df61d89e5981a490e) provided the encoder, including temporal dependency modeling, rate control, segmentation, transforms and CDEF. DigiWorld modifies those paths and the application. See the [original upstream README](https://github.com/AOMediaCodec/SVT-AV1/blob/997cac9ccb55ca91e763019df61d89e5981a490e/README.md) for project details. The original source headers, license, patent notice and third-party notices remain in place.
 - [nekotrix and SVT-AV1-Essential](https://github.com/nekotrix/SVT-AV1-Essential/blob/2a341eb3ac218bfabbf20dc8e5a80ce20370c76c/Source/Lib/Globals/enc_handle.c#L4750-L4788) supplied the long-side tile thresholds and layout policy. DigiWorld reimplemented the selection in enc_handle.c, made it opt-in and preserved manual settings on either axis.

@@ -4323,7 +4323,8 @@ static void set_param_based_on_input(SequenceControlSet* scs) {
     scs->mrp_ctrls_init = scs->mrp_ctrls;
     // set to 1 if multipass and less than 200 frames in resourcecordination
     scs->is_short_clip = scs->static_config.gop_constraint_rc ? 1 : 0;
-    if (allintra || scs->static_config.aq_mode == 1 || scs->static_config.scene_change_detection == 1 ||
+    if (scs->static_config.luminance_protection || allintra || scs->static_config.aq_mode == 1 ||
+        scs->static_config.scene_change_detection == 1 ||
         scs->vq_ctrls.sharpness_ctrls.tf == 1 || scs->static_config.enable_variance_boost || scs->static_config.rtc) {
         scs->calculate_variance = 1;
     } else {
@@ -4547,22 +4548,20 @@ static void copy_api_from_app(SequenceControlSet* scs, EbSvtAv1EncConfiguration*
 
     // MD Parameters
     scs->enable_hbd_mode_decision = SVT_EFFECTIVE_BIT_DEPTH(config_struct->encoder_bit_depth) > 8 ? DEFAULT : 0;
-    {
-        if (config_struct->tile_rows == DEFAULT && config_struct->tile_columns == DEFAULT) {
-            scs->static_config.tile_rows    = 0;
-            scs->static_config.tile_columns = 0;
 
+    // SVT-AV1-Essential's long-side thresholds. An explicit tile option, including zero,
+    // takes precedence for the entire grid. Later scaling restrictions still apply.
+    const bool manual_tiles = config_struct->tile_rows != DEFAULT || config_struct->tile_columns != DEFAULT;
+    scs->static_config.auto_tiling  = config_struct->auto_tiling && !manual_tiles;
+    scs->static_config.tile_rows    = config_struct->tile_rows == DEFAULT ? 0 : config_struct->tile_rows;
+    scs->static_config.tile_columns = config_struct->tile_columns == DEFAULT ? 0 : config_struct->tile_columns;
+    if (scs->static_config.auto_tiling) {
+        const uint32_t longest = MAX(config_struct->source_width, config_struct->source_height);
+        const int32_t  splits  = longest >= 3840 ? 2 : longest >= 1920 ? 1 : 0;
+        if (config_struct->source_height > config_struct->source_width) {
+            scs->static_config.tile_rows = splits;
         } else {
-            if (config_struct->tile_rows == DEFAULT) {
-                scs->static_config.tile_rows    = 0;
-                scs->static_config.tile_columns = config_struct->tile_columns;
-            } else if (config_struct->tile_columns == DEFAULT) {
-                scs->static_config.tile_rows    = config_struct->tile_rows;
-                scs->static_config.tile_columns = 0;
-            } else {
-                scs->static_config.tile_rows    = config_struct->tile_rows;
-                scs->static_config.tile_columns = config_struct->tile_columns;
-            }
+            scs->static_config.tile_columns = splits;
         }
     }
 
@@ -4865,6 +4864,14 @@ static void copy_api_from_app(SequenceControlSet* scs, EbSvtAv1EncConfiguration*
 
     // Variance Boost
     scs->static_config.enable_variance_boost   = config_struct->enable_variance_boost;
+    scs->static_config.luminance_protection    = config_struct->luminance_protection;
+    scs->static_config.luminance_strength      = config_struct->luminance_strength;
+    scs->static_config.luminance_selective     = config_struct->luminance_selective;
+    scs->static_config.luminance_budget        = config_struct->luminance_budget;
+    scs->static_config.live_boundary           = config_struct->live_boundary;
+    scs->static_config.luminance_temporal      = config_struct->luminance_temporal;
+    scs->static_config.static_background       = config_struct->static_background;
+    scs->static_config.shade_boost             = config_struct->shade_boost;
     scs->static_config.variance_boost_strength = config_struct->variance_boost_strength;
 #if OPT_OPERATIONS_BIS
     scs->static_config.variance_octile = scs->static_config.enable_variance_boost ? config_struct->variance_octile : 0;
@@ -4958,6 +4965,179 @@ static void copy_api_from_app(SequenceControlSet* scs, EbSvtAv1EncConfiguration*
 
 * Set Parameter
 **********************************/
+// The source prepass writes one qualification flag and 30 x 17 binary
+// shading decisions per picture. The flag is evaluated before GOP gating.
+#ifdef DW_MEDIA
+// Borrow the app's immutable arrays only during synchronous set_parameter.
+// Keep the public encoder configuration and other threads independent.
+static __declspec(thread) const uint8_t *dw_shade, *dw_static;
+static __declspec(thread) int dw_frames;
+void dw_supply_maps(const uint8_t *shade, const uint8_t *fixed, int frames) {
+    dw_shade = shade;
+    dw_static = fixed;
+    dw_frames = frames;
+}
+#endif
+static EbErrorType prepare_shade_map(EncodeContext *ctx, EbSvtAv1EncConfiguration *profile) {
+    enum { CELLS = 510, STRIDE = CELLS + 1 };
+    EB_FREE(ctx->shade_data);
+    EB_FREE(ctx->shade_events);
+    ctx->shade_frames = 0;
+    const unsigned mode = profile->static_background;
+    const unsigned shade = profile->shade_boost ? profile->shade_boost :
+        mode == 4 ? 2 : (mode == 2 || mode == 3) ? 1 : 0;
+    if (!shade) return EB_ErrorNone;
+    if (shade > 2) {
+        SVT_ERROR("Shade boost must be 0, 1 or 2\n");
+        return EB_ErrorBadParameter;
+    }
+    if (profile->enable_roi_map || profile->source_width != 1920 || profile->source_height != 1080 ||
+        profile->superres_mode || profile->resize_mode || profile->pass || profile->lossless ||
+        profile->rate_control_mode != SVT_AV1_RC_MODE_CQP_OR_CRF || profile->aq_mode != 2) {
+        SVT_ERROR("Shade boost requires 1920x1080 single-pass CRF with AQ 2, no resize, superres or external ROI\n");
+        return EB_ErrorBadParameter;
+    }
+    if (shade == 1 && (profile->multiply_keyint || profile->intra_period_length < 0 ||
+                       profile->intra_refresh_type != 2)) {
+        SVT_ERROR("Selective shade boost requires a fixed closed GOP in frames\n");
+        return EB_ErrorBadParameter;
+    }
+    size_t n;
+#ifdef DW_MEDIA
+    if (dw_shade) {
+        if (dw_frames < 1 || dw_frames > 1000000 || (mode >= 3 && (uint32_t)dw_frames != ctx->static_frames)) return EB_ErrorBadParameter;
+        n = (size_t)dw_frames * 511;
+        EB_NO_THROW_MALLOC(ctx->shade_data, n);
+        if (!ctx->shade_data) return EB_ErrorInsufficientResources;
+        memcpy(ctx->shade_data, dw_shade, n);
+    } else
+#endif
+    {
+        FILE *fp = fopen("shade.bin", "rb");
+        long length = fp && !fseek(fp, 0, SEEK_END) ? ftell(fp) : -1;
+        if (length <= 0 || length > STRIDE * 1000000L || length % STRIDE ||
+            (mode >= 3 && length / STRIDE != ctx->static_frames) || fseek(fp, 0, SEEK_SET)) {
+            if (fp) fclose(fp);
+            SVT_ERROR("Missing or invalid shade.bin. Provide a mapped input\n");
+            return EB_ErrorBadParameter;
+        }
+        EB_NO_THROW_MALLOC(ctx->shade_data, (size_t)length);
+        if (!ctx->shade_data) {
+            fclose(fp);
+            return EB_ErrorInsufficientResources;
+        }
+        n = fread(ctx->shade_data, 1, (size_t)length, fp);
+        fclose(fp);
+        if (n != (size_t)length) return EB_ErrorBadParameter;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        if (ctx->shade_data[i] > 1) {
+            SVT_ERROR("Invalid shading map entry\n");
+            return EB_ErrorBadParameter;
+        }
+    }
+    const uint32_t frames = (uint32_t)(n / STRIDE);
+    const uint32_t step = shade == 1 ? (uint32_t)profile->intra_period_length + 1 : frames;
+    unsigned active = 0;
+    for (uint32_t start = 0; start < frames; start += step) {
+        const uint32_t end = start + step < frames ? start + step : frames;
+        int apply = shade == 2;
+        unsigned run = 0;
+        for (uint32_t i = start; i < end && !apply; ++i) {
+            run = ctx->shade_data[i * STRIDE] ? run + 1 : 0;
+            apply = run >= 12;
+        }
+        for (uint32_t i = start; i < end; ++i) {
+            uint8_t *row = ctx->shade_data + i * STRIDE + 1;
+            if (!apply) memset(row, 0, CELLS);
+            for (unsigned j = 0; j < CELLS; ++j) {
+                if (row[j] && mode >= 3 && ctx->static_map[i * CELLS + j]) {
+                    SVT_ERROR("Static and shading maps overlap\n");
+                    return EB_ErrorBadParameter;
+                }
+                active += row[j];
+            }
+        }
+    }
+    SVT_INFO("SVT [config]: shade boost 16 %s (%s), %u active blocks\n",
+             shade == 1 ? "Selective" : "Full", profile->shade_boost ? "override" : "profile", active);
+    // A completely skipped clip must use the original coding path.
+    if (!active && !(profile->live_roi && mode>=3)) return EB_ErrorNone;
+    profile->enable_roi_map = true;
+    profile->roi_map_block_size = 64;
+    EB_NO_THROW_MALLOC(ctx->shade_events, frames * sizeof(*ctx->shade_events));
+    if (!ctx->shade_events) return EB_ErrorInsufficientResources;
+    memset(ctx->shade_events, 0, frames * sizeof(*ctx->shade_events));
+    for (uint32_t i = 0; i < frames; ++i) {
+        SvtAv1RoiMapEvt *evt = &ctx->shade_events[i];
+        evt->start_picture_number = i;
+        evt->retain_shade = (uint8_t)(active != 0);
+        evt->b64_seg_map = ctx->shade_data + i * STRIDE + 1;
+        // Match SVT's ROI parser, including single-segment pictures.
+        if (!memchr(evt->b64_seg_map, 0, CELLS)) {
+            memset(evt->b64_seg_map, 0, CELLS);
+            evt->seg_qp[0] = -16;
+        } else if (memchr(evt->b64_seg_map, 1, CELLS)) {
+            evt->max_seg_id = 1;
+            evt->seg_qp[1] = -16;
+        }
+    }
+    ctx->shade_frames = frames;
+    return EB_ErrorNone;
+}
+
+
+// Resolve the tune on a private copy, once all command-line and API options are known.
+static EbErrorType apply_animation_profile(EbSvtAv1EncConfiguration* cfg) {
+    const uint8_t user = cfg->animation_user_opts;
+    const bool animation = cfg->tune == TUNE_ANIMATION;
+    if (animation) {
+        if (cfg->rate_control_mode != SVT_AV1_RC_MODE_CQP_OR_CRF || cfg->pass || cfg->lossless) {
+            SVT_ERROR("Animation requires single-pass lossy CRF/CQP\n");
+            return EB_ErrorBadParameter;
+        }
+        if (!(user & SVT_AV1_USER_LUMA))
+            cfg->luminance_protection = true;
+        if (!(user & SVT_AV1_USER_STRENGTH) && cfg->luminance_strength == 100)
+            cfg->luminance_strength = 25;
+        if (!(user & SVT_AV1_USER_SELECTIVE))
+            cfg->luminance_selective = true;
+        if (!(user & SVT_AV1_USER_BUDGET) && !cfg->luminance_budget)
+            cfg->luminance_budget = 3;
+        // Do not turn Guarded back on when a caller disabled one of its prerequisites.
+        if (!(user & SVT_AV1_USER_TEMPORAL) && !cfg->luminance_temporal &&
+            cfg->luminance_protection && cfg->luminance_selective && cfg->luminance_budget)
+            cfg->luminance_temporal = 1;
+        if (!(user & SVT_AV1_USER_BOUNDARY) && !cfg->live_boundary && cfg->encoder_bit_depth == EB_TEN_BIT)
+            cfg->live_boundary = 1;
+    }
+
+    // An explicit offset recipe owns both fields. Never inject a partial -12 recipe:
+    // that would apply an unconditional chroma shift on frames without a detection.
+    bool offsets = (user & SVT_AV1_USER_CHROMA_OFFSETS) || cfg->key_frame_chroma_qindex_offset != 0;
+    for (int i = 0; i < EB_MAX_TEMPORAL_LAYERS; ++i)
+        offsets |= cfg->chroma_qindex_offsets[i] != 0;
+    if (offsets && (cfg->half_chroma || (user & SVT_AV1_USER_HALF_CHROMA))) {
+        SVT_ERROR("Use either --half-chroma or explicit chroma Q-index offsets\n");
+        return EB_ErrorBadParameter;
+    }
+    if (animation && cfg->live_roi && !offsets && !(user & SVT_AV1_USER_HALF_CHROMA))
+        cfg->half_chroma = true;
+    if (cfg->half_chroma) {
+        if ((!animation && cfg->tune != TUNE_PSNR) || cfg->enc_mode != ENC_M6 ||
+            (!cfg->live_roi && !cfg->enable_roi_map) || cfg->roi_map_block_size != 64 ||
+            cfg->rate_control_mode != SVT_AV1_RC_MODE_CQP_OR_CRF || cfg->pass || cfg->lossless) {
+            SVT_ERROR("Half Chroma requires single-pass lossy CRF/CQP, P6, PSNR or Animation and 64-pixel Live/ROI input\n");
+            return EB_ErrorBadParameter;
+        }
+        cfg->key_frame_chroma_qindex_offset = -12;
+        for (int i = 0; i < EB_MAX_TEMPORAL_LAYERS; ++i)
+            cfg->chroma_qindex_offsets[i] = -12;
+        SVT_INFO("SVT [config]: Half Chroma enabled (conditional -12)\n");
+    }
+    return EB_ErrorNone;
+}
+
 EB_API EbErrorType svt_av1_enc_set_parameter(EbComponentType*          svt_enc_component,
                                              EbSvtAv1EncConfiguration* config_struct) {
     if (svt_enc_component == NULL || config_struct == NULL) {
@@ -4966,6 +5146,89 @@ EB_API EbErrorType svt_av1_enc_set_parameter(EbComponentType*          svt_enc_c
 
     EbEncHandle*        enc_handle = (EbEncHandle*)svt_enc_component->p_component_private;
     SequenceControlSet* scs        = enc_handle->scs_instance->scs;
+
+    EbSvtAv1EncConfiguration profile = *config_struct;
+    const EbErrorType profile_status = apply_animation_profile(&profile);
+    if (profile_status != EB_ErrorNone) return profile_status;
+    if (profile.static_background) {
+        // Direct API callers bypass the application's pre-scan normalization.
+        if (profile.static_background == 1) {
+            SVT_WARN("The --static-background 1 slot is reserved and has no implementation. "
+                     "Defaulting to --static-background 2 (Uniform).\n");
+            profile.static_background = 2;
+        }
+        const int mode = profile.static_background;
+        if ((mode != 2 && mode != 3 && mode != 4) || profile.rate_control_mode != SVT_AV1_RC_MODE_CQP_OR_CRF ||
+            profile.aq_mode != 2 || profile.lossless || profile.pass || profile.enable_roi_map) {
+            SVT_ERROR("Static background requires mode 2, 3 or 4 and single-pass CRF with AQ 2, no ROI\n");
+            return EB_ErrorBadParameter;
+        }
+        // Legacy static modes keep their fixed policy. Animation already resolved explicit overrides.
+        if (profile.tune != TUNE_ANIMATION) {
+            profile.luminance_protection = true;
+            profile.luminance_selective = true;
+            profile.luminance_strength = 25;
+            profile.luminance_budget = 3;
+            profile.luminance_temporal = 1;
+        }
+        if (mode == 4) {
+            if (profile.max_bit_rate) {
+                SVT_WARN("Static background 4 ignores max bitrate\n");
+            }
+            profile.max_bit_rate = 0;
+        }
+        if (mode == 3 || mode == 4) {
+            if (profile.source_width != 1920 || profile.source_height != 1080 ||
+                profile.superres_mode || profile.resize_mode || profile.enc_mode != 6 ||
+                profile.pred_structure != RANDOM_ACCESS) {
+                SVT_ERROR("Static map requires preset 6, random access, 1920x1080, no resize or superres\n");
+                return EB_ErrorBadParameter;
+            }
+            // One immutable byte per 64x64 block, in display order.
+            EncodeContext *ctx = scs->enc_ctx;
+            size_t n;
+#ifdef DW_MEDIA
+            if (dw_static) {
+                if (dw_frames < 1 || dw_frames > 1000000) return EB_ErrorBadParameter;
+                n = (size_t)dw_frames * 510;
+                EB_FREE(ctx->static_map);
+                EB_NO_THROW_MALLOC(ctx->static_map, n);
+                if (!ctx->static_map) return EB_ErrorInsufficientResources;
+                memcpy(ctx->static_map, dw_static, n);
+            } else
+#endif
+            {
+                FILE *fp = fopen("static.bin", "rb");
+                long length = fp && !fseek(fp, 0, SEEK_END) ? ftell(fp) : -1;
+                if (length <= 0 || length > 510L * 1000000L || length % 510 || fseek(fp, 0, SEEK_SET)) {
+                    if (fp) fclose(fp);
+                    SVT_ERROR("Missing or invalid static.bin in working directory. Provide a mapped input.\n");
+                    return EB_ErrorBadParameter;
+                }
+                EB_FREE(ctx->static_map);
+                ctx->static_frames = 0;
+                EB_NO_THROW_MALLOC(ctx->static_map, (size_t)length);
+                if (!ctx->static_map) {
+                    fclose(fp);
+                    return EB_ErrorInsufficientResources;
+                }
+                n = fread(ctx->static_map, 1, (size_t)length, fp);
+                fclose(fp);
+                if (n != (size_t)length) return EB_ErrorBadParameter;
+            }
+            for (size_t i = 0; i < n; ++i) {
+                if (ctx->static_map[i] > 1) {
+                    SVT_ERROR("Invalid static map entry\n");
+                    return EB_ErrorBadParameter;
+                }
+            }
+            ctx->static_frames = (uint32_t)(n / 510);
+        }
+    }
+    const EbErrorType shade_status = prepare_shade_map(scs->enc_ctx, &profile);
+    if (shade_status != EB_ErrorNone) return shade_status;
+    if (profile.live_roi) profile.enable_roi_map = true;
+    config_struct = &profile;
     copy_api_from_app(scs, config_struct);
 
     EbErrorType return_error = svt_av1_verify_settings(scs);

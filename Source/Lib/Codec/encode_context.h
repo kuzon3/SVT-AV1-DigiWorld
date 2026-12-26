@@ -63,10 +63,16 @@ typedef struct RateControlIntervalParamContext {
     int     extend_minq;
     int     extend_maxq;
     int     extend_minq_fast;
+    bool    preserve_luminance_budget;
 } RateControlIntervalParamContext;
 
 typedef struct EncodeContext {
     EbDctor dctor;
+    uint8_t *static_map;
+    uint32_t static_frames;
+    uint8_t *shade_data;
+    SvtAv1RoiMapEvt *shade_events;
+    uint32_t shade_frames;
     // Callback Functions
     EbCallback* app_callback_ptr;
 

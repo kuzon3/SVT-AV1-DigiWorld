@@ -21,6 +21,9 @@
 #include "EbSvtAv1.h"
 #include "app_context.h"
 #include "app_config.h"
+#ifdef DW_MEDIA
+#include "dw_media.h"
+#endif
 #if DEBUG_ROI
 #include <inttypes.h>
 #endif
@@ -391,6 +394,28 @@ static EbErrorType parse_roi_map_file(EbConfig* app_cfg) {
         }
     }
 
+    // Opt in only for the fixed 161-frame research schedule and dense per-frame map format.
+    // The comparison harness verifies key positions and one map entry per displayed picture.
+    if (ret == EB_ErrorNone && block_size == 64) {
+        const uint64_t interval = 161;
+        for (SvtAv1RoiMapEvt* first = roi_map->evt_list; first;) {
+            SvtAv1RoiMapEvt* end = first;
+            unsigned active = 0, frames = 0;
+            int consecutive = first->start_picture_number % interval == 0;
+            while (end && end->start_picture_number / interval == first->start_picture_number / interval) {
+                consecutive &= end->start_picture_number == first->start_picture_number + frames;
+                active += end->max_seg_id > 0 || end->seg_qp[0] != 0;
+                frames++;
+                end = end->next;
+            }
+            if (consecutive && 2 * active >= frames) {
+                for (SvtAv1RoiMapEvt* e = first; e != end; e = e->next)
+                    e->hold_chroma = 1;
+            }
+            first = end;
+        }
+    }
+
     if (roi_map->evt_num == 0 && ret == EB_ErrorNone) {
         // empty roi map file
         ret = EB_ErrorBadParameter;
@@ -460,6 +485,10 @@ EbErrorType init_encoder(EbConfig* app_cfg) {
     // Initialize Port Activity Flags
     app_cfg->output_stream_port_active = APP_PortActive;
 
+    if (app_cfg->live_red) {
+        if (app_cfg->roi_map_file) return EB_ErrorBadParameter;
+        app_cfg->config.live_roi = 1;
+    }
     if (app_cfg->roi_map_file != NULL) {
         // Load ROI map data from file
         app_cfg->config.enable_roi_map = true;
@@ -469,12 +498,20 @@ EbErrorType init_encoder(EbConfig* app_cfg) {
         }
     }
 
+#ifdef DW_MEDIA
+    if (!dw_prepare(app_cfg)) return EB_ErrorBadParameter;
+#endif
     // Send over all configuration parameters
     // Set the Parameters
     EbErrorType return_error = svt_av1_enc_set_parameter(app_cfg->svt_encoder_handle, &app_cfg->config);
 
     if (return_error != EB_ErrorNone) {
         return return_error;
+    }
+    // Start the asynchronous reader only after the encoder has accepted the options.
+    if (app_cfg->live_red) {
+        extern void rd_begin(EbConfig*);
+        rd_begin(app_cfg);
     }
     // STEP 5: Init Encoder
     return_error = svt_av1_enc_init(app_cfg->svt_encoder_handle);
@@ -528,6 +565,8 @@ EbErrorType de_init_encoder(EbConfig* app_cfg) {
 
     // Destruct the component
     svt_av1_enc_deinit_handle(app_cfg->svt_encoder_handle);
+    extern void rd_finish(EbConfig*);
+    rd_finish(app_cfg);
 
     return return_error;
 }

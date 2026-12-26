@@ -30,3 +30,20 @@ third_party/aom/lib/*/aom.lib
 third_party/aom/lib/*/*/aom.lib
 third_party/safestringlib/dummy.c
 /offline_ci/
+
+# Local DigiWorld inputs, SDK sources and build products
+/Review/
+*.mkv
+*.mp4
+*.mov
+*.part
+*.pyc
+__pycache__/
+live-map.txt
+.env
+.env.*
+/tools/media-build/bin/
+/tools/media-build/sdk/
+/tools/media-build/src/
+/tools/media-build/zlib/
+/tools/media-build/z/

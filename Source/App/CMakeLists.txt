@@ -51,6 +51,19 @@ if(TARGET safestringlib)
     target_sources(SvtAv1EncApp PRIVATE $<TARGET_OBJECTS:safestringlib>)
 endif()
 
+if(DW_MEDIA_SDK)
+    target_sources(SvtAv1EncApp PRIVATE dw_media.c dw_maps.c dw_tiles.c)
+    set_source_files_properties(dw_tiles.c PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    target_include_directories(SvtAv1EncApp SYSTEM PRIVATE "${DW_MEDIA_SDK}/include")
+    foreach(component avformat avcodec swscale avutil)
+        target_link_libraries(SvtAv1EncApp PRIVATE "${DW_MEDIA_SDK}/bin/${component}.lib")
+    endforeach()
+    foreach(component avformat-63 avcodec-63 swscale-10 avutil-61)
+        add_custom_command(TARGET SvtAv1EncApp POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${DW_MEDIA_SDK}/bin/${component}.dll" "$<TARGET_FILE_DIR:SvtAv1EncApp>" VERBATIM)
+    endforeach()
+endif()
+
 #********** SET COMPILE FLAGS************
 # Link the Encoder App
 target_link_libraries(SvtAv1EncApp PRIVATE SvtAv1Enc)

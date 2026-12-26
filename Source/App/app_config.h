@@ -202,6 +202,8 @@ typedef struct EbConfig {
     EbSvtIOFormat       conversion_buffer;
 
     FILE*         roi_map_file;
+    int live_red;
+    void *live_red_state;
     SvtAv1RoiMap* roi_map;
 
     char*          fgs_table_path;

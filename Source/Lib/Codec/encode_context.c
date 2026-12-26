@@ -65,6 +65,9 @@ static void encode_context_dctor(EbPtr p) {
     EB_DELETE_PTR_ARRAY(obj->picture_decision_reorder_queue, obj->picture_decision_reorder_queue_size);
     obj->picture_decision_reorder_queue_size = 0;
     EB_FREE(obj->pre_assignment_buffer);
+    EB_FREE(obj->static_map);
+    EB_FREE(obj->shade_events);
+    EB_FREE(obj->shade_data);
     EB_DELETE_PTR_ARRAY(obj->pic_mgr_input_pic_list, obj->pic_mgr_input_pic_list_size);
     obj->pic_mgr_input_pic_list_size = 0;
     EB_DELETE_PTR_ARRAY(obj->ref_pic_list, obj->ref_pic_list_length);
@@ -91,6 +94,11 @@ EbErrorType svt_aom_encode_context_ctor(EncodeContext* enc_ctx, EbPtr object_ini
     uint32_t picture_index;
 
     enc_ctx->dctor = encode_context_dctor;
+    enc_ctx->static_map = NULL;
+    enc_ctx->shade_events = NULL;
+    enc_ctx->shade_data = NULL;
+    enc_ctx->shade_frames = 0;
+    enc_ctx->static_frames = 0;
 
     (void)object_init_data_ptr;
     CHECK_REPORT_ERROR(1, enc_ctx->app_callback_ptr, EB_ENC_EC_ERROR29);
@@ -140,6 +148,7 @@ EbErrorType svt_aom_encode_context_ctor(EncodeContext* enc_ctx, EbPtr object_ini
 
     for (int interval_index = 0; interval_index < PARALLEL_GOP_MAX_NUMBER; interval_index++) {
         enc_ctx->rc_param_queue[interval_index]->first_poc                = 0;
+        enc_ctx->rc_param_queue[interval_index]->preserve_luminance_budget = false;
         enc_ctx->rc_param_queue[interval_index]->processed_frame_number   = 0;
         enc_ctx->rc_param_queue[interval_index]->size                     = -1;
         enc_ctx->rc_param_queue[interval_index]->end_of_seq_seen          = 0;

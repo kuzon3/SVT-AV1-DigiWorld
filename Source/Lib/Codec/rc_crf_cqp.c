@@ -538,10 +538,26 @@ void svt_av1_rc_calc_qindex_crf_cqp(PictureControlSet* pcs, SequenceControlSet* 
 
     // Calculate chroma qindex
     int32_t chroma_qindex = new_qindex;
-    if (frame_is_intra_only(ppcs)) {
-        chroma_qindex += scs->static_config.key_frame_chroma_qindex_offset;
+    const int32_t configured_chroma = frame_is_intra_only(ppcs)
+        ? scs->static_config.key_frame_chroma_qindex_offset
+        : scs->static_config.chroma_qindex_offsets[pcs->temporal_layer_index];
+    // Conditional Half Chroma is shared by Animation and the original PSNR recipe.
+    // Use this picture's ROI event, including hidden references. Never carry state in coding order.
+    const bool gate = scs->static_config.enable_roi_map && scs->static_config.roi_map_block_size == 64 &&
+        scs->static_config.enc_mode == ENC_M6 &&
+        (scs->static_config.tune == TUNE_PSNR || scs->static_config.tune == TUNE_ANIMATION) &&
+        configured_chroma == -12 && scs->static_config.key_frame_chroma_qindex_offset == -12;
+    const SvtAv1RoiMapEvt* roi = gate ? ppcs->roi_map_evt : NULL;
+    if (roi && roi->live_decide) {
+        if (roi->live_active || roi->live_decide(roi->live_group))
+            chroma_qindex += configured_chroma;
+        else if (!roi->retain_shade)
+            ppcs->roi_map_evt = NULL;
+    } else if (gate && (!roi || (!roi->hold_chroma && roi->max_seg_id == 0 && roi->seg_qp[0] == 0))) {
+        // The normal AQ path runs immediately after this call. Do not modify the shared map.
+        ppcs->roi_map_evt = NULL;
     } else {
-        chroma_qindex += scs->static_config.chroma_qindex_offsets[pcs->temporal_layer_index];
+        chroma_qindex += configured_chroma;
     }
 
     if (scs->static_config.tune == TUNE_IQ) {

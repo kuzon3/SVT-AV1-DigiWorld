@@ -1128,6 +1128,15 @@ static void picture_parent_control_set_dctor(EbPtr ptr) {
     if (obj->variance) {
         EB_FREE_2D(obj->variance);
     }
+    if (obj->dark_luma) {
+        EB_FREE_ARRAY(obj->dark_luma);
+    }
+    if (obj->protection_mean_q8) {
+        EB_FREE_ARRAY(obj->protection_mean_q8);
+    }
+    if (obj->budget_blocks) {
+        EB_FREE_ARRAY(obj->budget_blocks);
+    }
 
     if (obj->picture_histogram) {
         for (int region_in_picture_width_index = 0; region_in_picture_width_index < MAX_NUMBER_OF_REGIONS_IN_WIDTH;
@@ -1236,6 +1245,9 @@ static EbErrorType picture_parent_control_set_ctor(PictureParentControlSet* obje
     object_ptr->enhanced_pic            = NULL;
     object_ptr->enhanced_downscaled_pic = NULL;
     object_ptr->enhanced_unscaled_pic   = NULL;
+    object_ptr->dark_luma               = NULL;
+    object_ptr->protection_mean_q8      = NULL;
+    object_ptr->budget_blocks           = NULL;
 
     if (init_data_ptr->color_format >= EB_YUV422) {
         EbPictureBufferDescInitData input_pic_buf_desc_init_data;
@@ -1278,6 +1290,15 @@ static EbErrorType picture_parent_control_set_ctor(PictureParentControlSet* obje
             block_count = 1;
         }
         EB_MALLOC_2D(object_ptr->variance, object_ptr->b64_total_count, block_count);
+        if (init_data_ptr->static_config.luminance_protection) {
+            EB_MALLOC_ARRAY(object_ptr->dark_luma, object_ptr->b64_total_count);
+            if (init_data_ptr->static_config.luminance_budget) {
+                EB_MALLOC_ARRAY(object_ptr->budget_blocks, object_ptr->b64_total_count);
+            }
+            if (init_data_ptr->static_config.luminance_selective) {
+                EB_MALLOC_ARRAY(object_ptr->protection_mean_q8, object_ptr->b64_total_count);
+            }
+        }
     }
     if (init_data_ptr->calc_hist) {
         EB_ALLOC_PTR_ARRAY(object_ptr->picture_histogram, MAX_NUMBER_OF_REGIONS_IN_WIDTH);

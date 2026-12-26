@@ -102,6 +102,20 @@ uint8_t svt_aom_quantize_inv_quantize(PictureControlSet* pcs, ModeDecisionContex
                                       int16_t txb_skip_context, int16_t dc_sign_context, PredictionMode pred_mode,
                                       uint32_t lambda, bool is_encode_pass);
 
+// Valid only for the duration of final Cr quantization on this worker.
+typedef struct DwVBoundary {
+    const uint16_t *source, *pred;
+    int x, y, ss, ps, left, top, xmin, ymin;
+    bool *relay_warning;
+} DwVBoundary;
+
+uint8_t svt_aom_quantize_inv_quantize_with_boundary(PictureControlSet* pcs, ModeDecisionContext* ctx, int32_t* coeff,
+                                      int32_t* quant_coeff, int32_t* recon_coeff, uint32_t qindex,
+                                      int32_t segmentation_qp_offset, TxSize txsize, uint16_t* eob,
+                                      uint32_t component_type, uint32_t bit_depth, TxType tx_type,
+                                      int16_t txb_skip_context, int16_t dc_sign_context, PredictionMode pred_mode,
+                                      uint32_t lambda, bool is_encode_pass, const DwVBoundary *edge);
+
 void svt_aom_quantize_inv_quantize_light(PictureControlSet* pcs, int32_t* coeff, int32_t* quant_coeff,
                                          int32_t* recon_coeff, uint32_t qindex, TxSize txsize, uint16_t* eob,
                                          uint32_t bit_depth, TxType tx_type);

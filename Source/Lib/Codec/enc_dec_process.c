@@ -3107,6 +3107,16 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
                         pcs->sb_max_sq_size[sb_index] = 0;
                     }
                     sb_ptr->final_blk_cnt = 0;
+                    // Relay follows the same completed top and left dependencies
+                    // as prediction. A reused SB must never carry a previous picture's state.
+                    sb_ptr->relay_warning = false;
+                    if (scs->static_config.live_boundary && sb_size == 64 && !pcs->ppcs->is_ref) {
+                        const bool left = sb_origin_x > 4u * sb_ptr->tile_info.mi_col_start;
+                        const bool top  = sb_origin_y > 4u * sb_ptr->tile_info.mi_row_start;
+                        sb_ptr->relay_warning =
+                            (left && pcs->sb_ptr_array[sb_index - 1]->relay_warning) ||
+                            (top && pcs->sb_ptr_array[sb_index - pic_width_in_sb]->relay_warning);
+                    }
                     // A single EncDec thread codes the SBs one at a time, so it packs their blocks back to back in
                     // the pool (paging in only the blocks coded) instead of using each SB's worst-case slice
                     const bool pack_blks = scs->enc_dec_process_init_count == 1;

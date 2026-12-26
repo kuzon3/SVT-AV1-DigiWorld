@@ -4553,6 +4553,7 @@ static void update_rc_param_queue(PictureParentControlSet* ppcs, EncodeContext* 
         svt_aom_assert_err(enc_cxt->rc_param_queue[enc_cxt->rc_param_queue_head_index]->size == -1,
                            "The head in rc paramqueue is not empty");
         enc_cxt->rc_param_queue[enc_cxt->rc_param_queue_head_index]->first_poc = ppcs->picture_number;
+        enc_cxt->rc_param_queue[enc_cxt->rc_param_queue_head_index]->preserve_luminance_budget = false;
         svt_release_mutex(enc_cxt->rc_param_queue_mutex);
     }
     // Store the pointer to the right spot in the RC param queue under PCS

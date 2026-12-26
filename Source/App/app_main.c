@@ -27,6 +27,10 @@
 #include <stdint.h>
 #include <string.h>
 #include "app_config.h"
+#ifdef DW_MEDIA
+#include "dw_media.h"
+#endif
+#include "digiworld_version.h"
 #include "app_context.h"
 #include "svt_time.h"
 #include <fcntl.h>
@@ -64,6 +68,7 @@ void process_output_recon_buffer(EncChannel* c);
 void process_output_stream_buffer(EncChannel* c, EncApp* enc_app, int32_t* frame_count);
 
 void init_reader(EbConfig* app_cfg);
+void configure_animation_reader(EbConfig* cfg);
 
 volatile int32_t keep_running = 1;
 
@@ -204,6 +209,7 @@ static EbErrorType enc_context_ctor(EncApp* enc_app, EncContext* enc_context, in
         }
         qsort(forced_keyframes->frames, forced_keyframes->count, sizeof(forced_keyframes->frames[0]), compar_uint64);
     }
+    configure_animation_reader(app_cfg);
     init_memory_file_map(app_cfg);
     init_reader(app_cfg);
 
@@ -451,6 +457,18 @@ int main(int argc, char* argv[]) {
     }
 
     if (get_help(argc, argv)) {
+#ifdef DW_MEDIA
+        fprintf(stdout, "\nDigiWorld native media (Windows)\n"
+                        "  -i PATH                  Local H.264 MKV/MP4, Y4M or raw video\n"
+                        "  -b PATH                  .mkv with copied tracks, .ivf or .obu video only\n"
+                        "  --video-stream N         Select absolute input video stream index\n"
+                        "  --audio-stream N         Copy one audio stream by absolute index (default all)\n"
+                        "  --subtitle-stream N      Copy one subtitle stream by absolute index (default all)\n"
+                        "  --video-only             Write MKV without side tracks or chapters\n"
+                        "  --audit-planes           Hash converted source planes for development checks\n"
+                        "  Use --video-only when limiting MKV output with -n. Use a new output filename.\n"
+                        "  H.264 input supports progressive SDR 4:2:0. Maps use 1080p and AVX2.\n");
+#endif
         return 0;
     }
 
@@ -458,6 +476,10 @@ int main(int argc, char* argv[]) {
         return 0;
     }
 
+    fprintf(stderr, "%s\n", DIGIWORLD_BANNER);
+#ifdef DW_MEDIA
+    if (!dw_options(&argc, argv)) return 1;
+#endif
     enc_app_ctor(&enc_app);
     passes = get_passes(argc, argv, enc_pass);
     if (passes == 0) {
@@ -484,5 +506,9 @@ int main(int argc, char* argv[]) {
 #if LOG_ENC_DONE
     fprintf(stderr, "all_done_encoding  %i frames \n", tot_frames_done);
 #endif
+#ifdef DW_MEDIA
+    return !dw_close(return_error == EB_ErrorNone);
+#else
     return return_error != EB_ErrorNone;
+#endif
 }

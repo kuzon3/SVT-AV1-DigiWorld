@@ -627,9 +627,9 @@ EbErrorType svt_av1_verify_settings(SequenceControlSet* scs) {
         return_error = EB_ErrorBadParameter;
     }
 #endif
-    if (config->tune > TUNE_VMAF) {
+    if (config->tune > TUNE_ANIMATION) {
         SVT_ERROR(
-            "Invalid tune flag [0 - 5, 0 for VQ, 1 for PSNR, 2 for SSIM, 3 for IQ, 4 for MS_SSIM, and 5 for VMAF], "
+            "Invalid tune flag [0 - 6, 0 for VQ, 1 for PSNR, 2 for SSIM, 3 for IQ, 4 for MS_SSIM, 5 for VMAF, 6 for Animation], "
             "your input: "
             "%d\n",
             config->tune);
@@ -949,6 +949,27 @@ EbErrorType svt_av1_verify_settings(SequenceControlSet* scs) {
         return_error = EB_ErrorBadParameter;
     }
 
+    if (config->live_boundary > 1 ||
+        (config->live_boundary && (config->encoder_bit_depth != EB_TEN_BIT || config->lossless ||
+         config->rate_control_mode != SVT_AV1_RC_MODE_CQP_OR_CRF || config->pass != 0))) {
+        SVT_ERROR("Live boundary must be 0 or 1 and requires single-pass, lossy 10-bit CRF/CQP when enabled\n");
+        return_error = EB_ErrorBadParameter;
+    }
+    if (config->luminance_temporal > 2 ||
+        (config->luminance_temporal && (!config->luminance_budget || !config->luminance_selective ||
+                                       !config->luminance_protection))) {
+        SVT_ERROR("Temporal luminance requires mode 1 or 2, selective protection and a positive budget\n");
+        return_error = EB_ErrorBadParameter;
+    }
+    if (config->luminance_budget > 100) {
+        SVT_ERROR("Luminance budget must be between 0 and 100\n");
+        return_error = EB_ErrorBadParameter;
+    }
+    if (config->luminance_strength < 1 || config->luminance_strength > 100) {
+        SVT_ERROR("Luminance strength must be between 1 and 100\n");
+        return_error = EB_ErrorBadParameter;
+    }
+
     if (config->variance_boost_strength < 1 || config->variance_boost_strength > 4) {
         SVT_ERROR("Variance Boost strength must be between 1 and 4\n");
         return_error = EB_ErrorBadParameter;
@@ -1029,6 +1050,18 @@ EbErrorType svt_av1_set_default_params(EbSvtAv1EncConfiguration* config_ptr) {
     config_ptr->stat_report              = 0;
     config_ptr->tile_rows                = DEFAULT;
     config_ptr->tile_columns             = DEFAULT;
+    config_ptr->auto_tiling              = false;
+    config_ptr->luminance_protection     = false;
+    config_ptr->luminance_strength       = 100;
+    config_ptr->luminance_selective      = false;
+    config_ptr->luminance_budget         = 0;
+    config_ptr->luminance_temporal       = 0;
+    config_ptr->static_background        = 0;
+    config_ptr->shade_boost              = 0;
+    config_ptr->live_boundary            = 0;
+    config_ptr->live_roi                 = 0;
+    config_ptr->animation_user_opts      = 0;
+    config_ptr->half_chroma              = false;
     config_ptr->qp                       = DEFAULT_QP;
     config_ptr->use_qp_file              = false;
     config_ptr->use_fixed_qindex_offsets = 0;
@@ -1055,7 +1088,7 @@ EbErrorType svt_av1_set_default_params(EbSvtAv1EncConfiguration* config_ptr) {
     config_ptr->min_qp_allowed               = MIN_QP_AUTO;
     config_ptr->aq_mode                      = 2;
     config_ptr->enc_mode                     = ENC_M8;
-    config_ptr->intra_period_length          = -2;
+    config_ptr->intra_period_length          = 160; // --keyint 161 stores the number of intervening frames.
     config_ptr->multiply_keyint              = false;
     config_ptr->intra_refresh_type           = 2;
     config_ptr->hierarchical_levels          = HIERARCHICAL_LEVELS_AUTO;
@@ -1254,6 +1287,7 @@ void svt_av1_print_lib_params(SequenceControlSet* scs) {
                      : config->tune == TUNE_SSIM    ? "SSIM"
                      : config->tune == TUNE_MS_SSIM ? "MS_SSIM"
                      : config->tune == TUNE_VMAF    ? "VMAF"
+                     : config->tune == TUNE_ANIMATION ? "Animation"
                                                     : "IQ",
                  config->pred_structure == LOW_DELAY           ? "low delay"
                      : config->pred_structure == RANDOM_ACCESS ? "random access"
@@ -1298,6 +1332,31 @@ void svt_av1_print_lib_params(SequenceControlSet* scs) {
                     (int)config->target_bit_rate / 1000);
                 break;
             }
+        }
+        if (config->static_background) {
+            SVT_INFO("SVT [config]: static background mode %u (%s)\n", (unsigned)config->static_background,
+                     config->static_background == 2 ? "Uniform" : config->static_background == 3 ? "Refined Large" : "Large");
+        }
+        if (config->luminance_protection) {
+            SVT_INFO("SVT [config]: luminance protection enabled (TPL superblocks), strength %u%%\n",
+                     (unsigned)config->luminance_strength);
+            if (config->luminance_selective) {
+                SVT_INFO("SVT [config]: selective luminance enabled (mean Y 48 to 128)\n");
+            }
+            if (config->luminance_temporal) {
+                SVT_INFO("SVT [config]: temporal luminance mode %u\n", (unsigned)config->luminance_temporal);
+            }
+            if (config->luminance_budget) {
+                SVT_INFO("SVT [config]: luminance rate budget %u%%\n", (unsigned)config->luminance_budget);
+            }
+        }
+        if (config->live_boundary) {
+            SVT_INFO("SVT [config]: Focus + Relay V boundary protection enabled\n");
+        }
+        if (config->auto_tiling) {
+            SVT_INFO("SVT [config]: auto tiling (log2 columns / rows) : %d / %d\n",
+                     config->tile_columns,
+                     config->tile_rows);
         }
         if (config->rate_control_mode != SVT_AV1_RC_MODE_CBR) {
             if (!config->enable_variance_boost) {
@@ -2237,12 +2296,7 @@ static EbErrorType str_to_sframe_qp_offset(const char* nptr, SvtAv1SFramePositio
             return svt_aom_parse_##opt(&config_struct->opt, value) ? EB_ErrorNone : EB_ErrorBadParameter; \
     } while (0)
 
-#if CONFIG_ENABLE_FAST_DECODE_3
 static EbErrorType enc_parse_parameter(EbSvtAv1EncConfiguration* config_struct, const char* name, const char* value) {
-#else
-EB_API EbErrorType svt_av1_enc_parse_parameter(EbSvtAv1EncConfiguration* config_struct, const char* name,
-                                               const char* value) {
-#endif
     if (config_struct == NULL || name == NULL || value == NULL) {
         return EB_ErrorBadParameter;
     }
@@ -2423,6 +2477,12 @@ EB_API EbErrorType svt_av1_enc_parse_parameter(EbSvtAv1EncConfiguration* config_
         {"use-fixed-qindex-offsets", &config_struct->use_fixed_qindex_offsets},
         {"startup-mg-size", &config_struct->startup_mg_size},
         {"variance-boost-strength", &config_struct->variance_boost_strength},
+        {"luminance-strength", &config_struct->luminance_strength},
+        {"luminance-budget", &config_struct->luminance_budget},
+        {"luminance-temporal", &config_struct->luminance_temporal},
+        {"live-boundary", &config_struct->live_boundary},
+        {"static-background", &config_struct->static_background},
+        {"shade-boost", &config_struct->shade_boost},
         {"variance-octile", &config_struct->variance_octile},
         {"variance-boost-curve", &config_struct->variance_boost_curve},
         {"qp-scale-compress-strength", &config_struct->qp_scale_compress_strength},
@@ -2557,6 +2617,10 @@ EB_API EbErrorType svt_av1_enc_parse_parameter(EbSvtAv1EncConfiguration* config_
         {"enable-dg", &config_struct->enable_dg},
         {"gop-constraint-rc", &config_struct->gop_constraint_rc},
         {"enable-variance-boost", &config_struct->enable_variance_boost},
+        {"auto-tiling", &config_struct->auto_tiling},
+        {"luminance-protection", &config_struct->luminance_protection},
+        {"half-chroma", &config_struct->half_chroma},
+        {"luminance-selective", &config_struct->luminance_selective},
         {"lossless", &config_struct->lossless},
         {"avif", &config_struct->avif},
         {"rtc", &config_struct->rtc},
@@ -2576,9 +2640,34 @@ EB_API EbErrorType svt_av1_enc_parse_parameter(EbSvtAv1EncConfiguration* config_
     return return_error;
 }
 
-#if CONFIG_ENABLE_FAST_DECODE_3
 EB_API EbErrorType svt_av1_enc_parse_parameter(EbSvtAv1EncConfiguration* config_struct, const char* name,
                                                const char* value) {
+    const EbErrorType err = enc_parse_parameter(config_struct, name, value);
+    if (err != EB_ErrorNone) {
+        return err;
+    }
+    // Record intent only after a successful parse, including explicit zero/default values.
+    static const struct {
+        const char* name;
+        uint8_t     bit;
+    } animation_opts[] = {
+        {"luminance-protection", SVT_AV1_USER_LUMA},
+        {"luminance-strength", SVT_AV1_USER_STRENGTH},
+        {"luminance-selective", SVT_AV1_USER_SELECTIVE},
+        {"luminance-budget", SVT_AV1_USER_BUDGET},
+        {"luminance-temporal", SVT_AV1_USER_TEMPORAL},
+        {"live-boundary", SVT_AV1_USER_BOUNDARY},
+        {"key-frame-chroma-qindex-offset", SVT_AV1_USER_CHROMA_OFFSETS},
+        {"chroma-qindex-offsets", SVT_AV1_USER_CHROMA_OFFSETS},
+        {"half-chroma", SVT_AV1_USER_HALF_CHROMA},
+    };
+    for (size_t i = 0; i < sizeof(animation_opts) / sizeof(animation_opts[0]); ++i) {
+        if (!strcmp(name, animation_opts[i].name)) {
+            config_struct->animation_user_opts |= animation_opts[i].bit;
+            break;
+        }
+    }
+#if CONFIG_ENABLE_FAST_DECODE_3
     // Options that fast_decode 3 must leave as set by the caller
     static const struct {
         const char* name;
@@ -2594,15 +2683,11 @@ EB_API EbErrorType svt_av1_enc_parse_parameter(EbSvtAv1EncConfiguration* config_
         {"lambda-scale-factors", SVT_AV1_FD_USER_LAMBDA},
     };
 
-    const EbErrorType err = enc_parse_parameter(config_struct, name, value);
-    if (err != EB_ErrorNone) {
-        return err;
-    }
     for (size_t i = 0; i < sizeof(fd_user_opts) / sizeof(fd_user_opts[0]); i++) {
         if (!strcmp(name, fd_user_opts[i].name)) {
             config_struct->fast_decode_user_opts |= fd_user_opts[i].bit;
         }
     }
+#endif
     return err;
 }
-#endif

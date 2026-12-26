@@ -271,6 +271,10 @@ typedef struct SvtAv1RoiMapEvt {
     uint8_t*                b64_seg_map; // legacy name; one entry per configured ROI map block
     int16_t                 seg_qp[8]; // 8: MAX_SEGMENTS
     int8_t                  max_seg_id;
+    uint8_t                 hold_chroma; // Private study build only
+    void *live_group;
+    int (*live_decide)(void*);
+    uint8_t live_active, live_audit, retain_shade;
     struct SvtAv1RoiMapEvt* next;
 } SvtAv1RoiMapEvt;
 

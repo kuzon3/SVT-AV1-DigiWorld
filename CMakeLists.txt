@@ -712,6 +712,13 @@ if(UNIX AND NOT APPLE)
 endif()
 
 # Add Subdirectories
+set(DW_MEDIA_SDK "" CACHE PATH "DigiWorld MSVC FFmpeg SDK (optional)")
+if(DW_MEDIA_SDK)
+    if(NOT MSVC OR BUILD_SHARED_LIBS)
+        message(FATAL_ERROR "DigiWorld media requires the static MSVC encoder build")
+    endif()
+    add_compile_definitions(DW_MEDIA=1)
+endif()
 add_subdirectory(Source/Lib)
 if(BUILD_APPS)
     add_subdirectory(Source/App)

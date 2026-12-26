@@ -503,6 +503,111 @@ static void sb_setup_lambda(PictureControlSet* pcs, SuperBlock* sb_ptr) {
     ppcs->blk_lambda_tuning = true;
 }
 
+// Interpolate only the additional luminance adjustment. The pre-existing
+// TPL/variance decision at scale 0 is the reference for the rate estimate.
+static int budget_qindex(const LuminanceBudgetBlock* block, int scale) {
+    const int reduction = block->base_q - block->protected_q;
+    return block->base_q - ((reduction * scale + 128) >> 8);
+}
+
+static int64_t budget_rate(const LuminanceBudgetBlock* blocks, uint32_t count, const int* rate, int scale) {
+    int64_t total = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        total += rate[budget_qindex(&blocks[i], scale)];
+    }
+    return total;
+}
+
+static int tpl_block_q(const PictureParentControlSet* ppcs, int q, double beta) {
+    const int offset = svt_av1_get_deltaq_offset(
+        ppcs->scs->static_config.encoder_bit_depth, q, beta, ppcs->slice_type == I_SLICE);
+    return CLIP3(1, MAXQ, q + CLIP3(-35, 35, offset));
+}
+
+// Q8 fraction of the v4 picture budget. The existing selective means are
+// in 8-bit sample units times 256.
+static int adaptive_luminance_weight(const PictureControlSet* pcs, int64_t baseline, int64_t requested) {
+    const PictureParentControlSet* ppcs = pcs->ppcs;
+    const int64_t allowance = baseline * ppcs->scs->static_config.luminance_budget;
+    if (!ppcs->protection_mean_q8 || !ppcs->b64_total_count || allowance <= 0) {
+        return 256;
+    }
+
+    // The RC worker owns this decision. Keep it per keyframe interval,
+    // including when more than one interval is in flight.
+    const uint8_t mode = ppcs->scs->static_config.luminance_temporal;
+    if (!mode) {
+        return 256;
+    }
+    RateControlIntervalParamContext* interval = ppcs->rate_control_param_ptr;
+    const int64_t demand = (requested - baseline) * 100;
+    if (interval && ppcs->picture_number == interval->first_poc) {
+        interval->preserve_luminance_budget = demand >= 3 * allowance;
+    }
+    // A heavily constrained keyframe can affect its entire reference chain.
+    // Use the fixed budget for well-predicted detail only at moderate cost.
+    // At higher pressure keep the existing adaptive fade instead of overriding it.
+    if ((interval && interval->preserve_luminance_budget) ||
+        (ppcs->slice_type != I_SLICE && (ppcs->norm_me_dist <= 4096 ||
+         (mode == 1 && pcs->temporal_layer_index == 3)) && ppcs->pic_avg_variance >= 512 &&
+         2 * demand <= 5 * allowance)) {
+        return 256;
+    }
+    if (demand >= (ppcs->slice_type == I_SLICE ? 3 : 4) * allowance) {
+        return 256;
+    }
+    uint64_t sum = 0;
+    for (uint32_t i = 0; i < ppcs->b64_total_count; ++i) {
+        sum += ppcs->protection_mean_q8[i];
+    }
+    const int mean_q8 = (int)(sum / ppcs->b64_total_count);
+    // Protect shadows, fading in the reduction between mean Y 80 and 112.
+    // Fade it back out between two and four times the permitted cost.
+    const int light = CLIP3(0, 256, (mean_q8 - 80 * 256) / 32);
+    const int pressure = (int)CLIP3(0, 256, (demand - 2 * allowance) * 128 / allowance);
+    const int trim = mode == 1 ? (pcs->temporal_layer_index ? 192 : 128)
+                               : (pcs->temporal_layer_index ? 160 : 64);
+    return 256 - (trim * light * (256 - pressure) + 32768) / 65536;
+}
+
+// Use SVT's bits-per-MB curve as a relative cost before delta-Q
+// normalization and mode decision. A common scale keeps the result
+// independent of superblock order. No feedback across pictures.
+static int luminance_budget_scale(PictureControlSet* pcs, uint32_t count) {
+    PictureParentControlSet* ppcs   = pcs->ppcs;
+    LuminanceBudgetBlock*    blocks = ppcs->budget_blocks;
+    int                       rate[MAXQ + 1];
+    for (int q = 1; q <= MAXQ; ++q) {
+        rate[q] = svt_av1_rc_bits_per_mb(
+            ppcs->frm_hdr.frame_type, q, 1.0, ppcs->scs->static_config.encoder_bit_depth, ppcs->sc_class1);
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        const int q           = pcs->sb_ptr_array[i]->qindex;
+        const int base        = tpl_block_q(ppcs, q, blocks[i].base_beta);
+        const int proposed    = tpl_block_q(ppcs, q, ppcs->pa_me_data->tpl_beta[i]);
+        blocks[i].base_q      = (uint8_t)base;
+        blocks[i].protected_q = (uint8_t)AOMMIN(base, proposed);
+    }
+    const int64_t baseline = budget_rate(blocks, count, rate, 0);
+    const int64_t requested = budget_rate(blocks, count, rate, 256);
+    const int     weight    = adaptive_luminance_weight(pcs, baseline, requested);
+    const int64_t limit     = baseline * (25600 + weight * ppcs->scs->static_config.luminance_budget) / 25600;
+    if (requested <= limit) {
+        return 256;
+    }
+    int lo = 0, hi = 256;
+    while (hi - lo > 1) {
+        const int mid = (lo + hi) / 2;
+        if (budget_rate(blocks, count, rate, mid) <= limit) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    assert(budget_rate(blocks, count, rate, lo) <= limit);
+    return lo;
+}
+
 /******************************************************
  * svt_aom_sb_qp_derivation_tpl_la
  * Calculates the QP per SB based on the tpl statistics
@@ -521,29 +626,55 @@ void svt_aom_sb_qp_derivation_tpl_la(PictureControlSet* pcs) {
         sb_cnt = pcs->sb_total_count;
     }
     if (ppcs->r0_delta_qp_md && ppcs->tpl_is_valid == 1) {
+        const bool budget = ppcs->budget_blocks && ppcs->pa_me_data->tpl_stats_valid &&
+            !ppcs->frame_superres_enabled && !ppcs->frame_resize_enabled && sb_cnt <= ppcs->b64_total_count &&
+            sb_cnt == ((ppcs->aligned_width + scs->sb_size - 1) / scs->sb_size) *
+                          ((ppcs->aligned_height + scs->sb_size - 1) / scs->sb_size);
+        const int scale = budget ? luminance_budget_scale(pcs, sb_cnt) : 256;
+
+        const int mode = scs->static_config.static_background;
+        const int use_static = (mode == 3 || mode == 4) && ppcs->frm_hdr.delta_q_params.delta_q_present &&
+            sb_cnt == 510 && scs->sb_size == 64 && ppcs->picture_number < scs->enc_ctx->static_frames;
+        const uint8_t *map = use_static ? scs->enc_ctx->static_map + 510 * ppcs->picture_number : NULL;
+        int changed = 0, before_sum = 0, after_sum = 0;
+
 #if DEBUG_VAR_BOOST_STATS
         SVT_DEBUG("TPL qindex boost, frame %llu, temp. level %i\n", pcs->picture_number, pcs->temporal_layer_index);
 #endif
         for (uint32_t sb_addr = 0; sb_addr < sb_cnt; ++sb_addr) {
             SuperBlock* sb_ptr = pcs->sb_ptr_array[sb_addr];
-            double      beta   = ppcs->pa_me_data->tpl_beta[sb_addr];
-            int         offset = svt_av1_get_deltaq_offset(
-                scs->static_config.encoder_bit_depth, sb_ptr->qindex, beta, ppcs->slice_type == I_SLICE);
-            offset = AOMMIN(offset, 9 * 4 - 1);
-            offset = AOMMAX(offset, -9 * 4 + 1);
+            int q = budget ? budget_qindex(&ppcs->budget_blocks[sb_addr], scale)
+                                 : tpl_block_q(ppcs, sb_ptr->qindex, ppcs->pa_me_data->tpl_beta[sb_addr]);
 
 #if DEBUG_VAR_BOOST_STATS
-            SVT_DEBUG("%4d ", -offset);
+            SVT_DEBUG("%4d ", (int)sb_ptr->qindex - q);
             if (pcs->frame_width <= (sb_ptr->org_x + 64)) {
                 SVT_DEBUG("\n");
             }
 #endif
             // read back SB qindex value, and add TPL boost on top
             // q_index 0 is lossless, and is currently not supported in SVT-AV1
-            sb_ptr->qindex = CLIP3(1, MAXQ, (int16_t)sb_ptr->qindex + (int16_t)offset);
+
+            if (map && map[sb_addr]) {
+                const int limit = 8;
+                if (q > limit) {
+                    ++changed;
+                    before_sum += q;
+                    after_sum += limit;
+                    q = limit;
+                }
+            }
+            sb_ptr->qindex = (uint8_t)q;
 
             sb_setup_lambda(pcs, sb_ptr);
         }
+
+        if (use_static) {
+            fprintf(stderr,"STATIC,%llu,%d,%d,%d,%d,%d\n",(unsigned long long)ppcs->picture_number,
+                (int)pcs->temporal_layer_index,changed,before_sum,after_sum,
+                (int)ppcs->frm_hdr.delta_q_params.delta_q_res);
+        }
+
     }
 }
 

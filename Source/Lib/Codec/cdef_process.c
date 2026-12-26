@@ -491,6 +491,11 @@ static void cdef_seg_search(CdefContext* ctx, PictureControlSet* pcs, SequenceCo
 #endif
 
                 uint8_t subsampling_factor = cdef_ctrls->subsampling_factor;
+#if CONFIG_ENABLE_HIGH_BIT_DEPTH
+                if (is_16bit && pli == 0 && ppcs->enc_mode == ENC_M6 && ppcs->cdef_level == 5 &&
+                    subsampling_factor == 2)
+                    subsampling_factor = 1;
+#endif
                 /*
                 Cap the subsampling for certain block sizes.
 

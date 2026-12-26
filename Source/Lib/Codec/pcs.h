@@ -807,6 +807,12 @@ typedef struct RefMgmt {
     uint32_t use_id;
 } RefMgmt;
 
+typedef struct LuminanceBudgetBlock {
+    double  base_beta;
+    uint8_t base_q;
+    uint8_t protected_q;
+} LuminanceBudgetBlock;
+
 typedef struct PictureParentControlSet {
     EbDctor          dctor;
     EbObjectWrapper* input_pic_wrapper;
@@ -905,6 +911,9 @@ typedef struct PictureParentControlSet {
     EbObjectWrapper* ref_pa_pic_ptr_array[MAX_NUM_OF_REF_PIC_LIST][REF_LIST_MAX_DEPTH];
     uint64_t         ref_pic_poc_array[MAX_NUM_OF_REF_PIC_LIST][REF_LIST_MAX_DEPTH];
     uint16_t**       variance;
+    double*          dark_luma; // Mean of the darkest quarter of each 64x64 analysis block
+    uint16_t*        protection_mean_q8; // Whole 64x64 mean, only for selective protection
+    LuminanceBudgetBlock* budget_blocks;
     uint32_t         pre_assignment_buffer_count;
     uint16_t         pic_avg_variance;
     // RTC CBR key frames: histogram of the 8x8 luma variances (variance) in the bins of rtc_stat_bin()

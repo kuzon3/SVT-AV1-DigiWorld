@@ -1650,6 +1650,47 @@ void tpl_mc_flow_synthesizer(PictureParentControlSet* pcs_array[MAX_TPL_LA_SW], 
     return;
 }
 
+// Adapt the luminance term from 5fish SVT-AV1 (fd0fa67). Only raise the
+// local dependency estimate, leaving stock frame r0 and stronger TPL signals intact.
+static double luminance_beta_floor(const PictureParentControlSet* pcs, uint32_t x, uint32_t y, double* weight) {
+    const uint32_t cols = (pcs->aligned_width + 63) / 64;
+    const uint32_t rows = (pcs->aligned_height + 63) / 64;
+    const uint32_t span = pcs->scs->sb_size / 64;
+    double         sum  = 0;
+    uint32_t       mean_sum_q8 = 0;
+    unsigned       n    = 0;
+    // Average the available analysis blocks, including at partial 128x128 edges.
+    for (uint32_t r = y * span; r < (y + 1) * span && r < rows; ++r) {
+        for (uint32_t c = x * span; c < (x + 1) * span && c < cols; ++c) {
+            sum += pcs->dark_luma[r * cols + c];
+            if (pcs->protection_mean_q8) {
+                mean_sum_q8 += pcs->protection_mean_q8[r * cols + c];
+            }
+            ++n;
+        }
+    }
+    if (!n) {
+        return 0;
+    }
+    if (pcs->protection_mean_q8) {
+        // The whole-block mean gates the existing darkest-quarter signal.
+        // Smoothstep has zero slope at both ends of the transition.
+        const double mean = mean_sum_q8 / (256.0 * n);
+        const double t    = CLIP3(0.0, 1.0, (128.0 - mean) / 80.0);
+        *weight           = t * t * (3.0 - 2.0 * t);
+    }
+    const double luma = CLIP3(0.0, 255.0, sum / n);
+    const double a    = 128.0 * (255.0 - luma);
+    const double b    = 127.0 * luma;
+    const double dark = a * sqrt(a);
+    // Strength 3 maps to 2^3 - 1. Express the fork's Q8 costs in stock TPL units.
+    const double scale   = 256.0 / (1 << RDDIV_BITS);
+    const double bias    = 7.0 * scale * dark / (dark + b * sqrt(b));
+    const double knee    = 2.0 * scale;
+    const double adapted = bias > knee ? knee + 0.75 * (bias - knee) : bias;
+    return pcs->r0 * (1.0 + adapted);
+}
+
 void svt_aom_generate_r0beta(PictureParentControlSet* pcs) {
     Av1Common*          cm                    = pcs->av1_cm;
     SequenceControlSet* scs                   = pcs->scs;
@@ -1745,14 +1786,32 @@ void svt_aom_generate_r0beta(PictureParentControlSet* pcs) {
                     mc_dep_delta_sum += mc_dep_delta;
                 }
             }
-            double beta = 1.0;
+            double beta      = 1.0;
+            double base_beta = 1.0;
             if (recrf_dist_sum > 0) {
                 double rk = ((double)(recrf_dist_sum << (RDDIV_BITS))) /
                     ((recrf_dist_sum << RDDIV_BITS) + mc_dep_delta_sum);
-                beta = (pcs->r0 / rk);
+                beta = pcs->r0 / rk;
+                base_beta = beta;
+                // The analysis grid describes the unscaled source.
+                if (pcs->dark_luma && !pcs->frame_superres_enabled && !pcs->frame_resize_enabled &&
+                    pcs->b64_total_count == ((pcs->aligned_width + 63) / 64) * ((pcs->aligned_height + 63) / 64)) {
+                    double       weight     = 1.0;
+                    const double floor_beta = luminance_beta_floor(pcs, sb_x, sb_y, &weight);
+                    if (floor_beta > beta && weight > 0.0) {
+                        // Scale in log space because delta-Q uses a power of beta.
+                        const double strength = scs->static_config.luminance_strength * weight;
+                        beta = strength == 100.0 || beta <= 0.0 ? floor_beta
+                                                                : beta * pow(floor_beta / beta, strength / 100.0);
+                    }
+                }
                 assert(beta > 0.0);
             }
-            pcs->pa_me_data->tpl_beta[sb_y * picture_sb_width + sb_x] = beta;
+            const uint32_t addr = sb_y * picture_sb_width + sb_x;
+            if (pcs->budget_blocks && addr < pcs->b64_total_count) {
+                pcs->budget_blocks[addr].base_beta = base_beta;
+            }
+            pcs->pa_me_data->tpl_beta[addr] = beta;
         }
     }
     return;
