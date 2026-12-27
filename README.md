@@ -6,9 +6,9 @@ DigiWorld is an experimental [SVT-AV1](https://github.com/AOMediaCodec/SVT-AV1/t
 
 **Animation is available in the development build.** One command can read a compatible MKV or MP4, encode 10-bit AV1 and write an MKV with the original audio, subtitles and chapters. The application uses four FFmpeg DLLs alongside the executable. It runs without Python, batch launchers, an installed FFmpeg command or a dedicated GPU.
 
-**Full-episode support is still planned for release.** One complete episode passed 29 technical checks. Visual review, a matched stock comparison and validation on a second episode remain open.
+**Full-episode support is still planned for release.** One complete episode passed 29 technical checks. The maintainer completed the first visual review. A matched stock comparison and a second episode are still pending.
 
-[Getting started](#getting-started) · [Tunes](#tune-roadmap) · [Episode test](#first-episode-test) · [Roadmap](#standalone-roadmap) · [Feature history](#all-16-changes) · [Controls](#controls) · [Benchmarks](#anime-benchmarks) · [Boundary test](#boundary-protection-experiment) · [Credits](#credits)
+[Getting started](#getting-started) · [Speed presets](#animation-speed-presets) · [Tunes](#tune-roadmap) · [Episode test](#first-episode-test) · [Roadmap](#standalone-roadmap) · [Feature history](#all-16-changes) · [Controls](#controls) · [Benchmarks](#anime-benchmarks) · [Boundary test](#boundary-protection-experiment) · [Credits](#credits)
 
 ## Getting started
 
@@ -24,9 +24,22 @@ Use a new output filename. This is the first episode configuration. Static mode 
 - **Output** · MKV keeps source presentation timestamps at millisecond resolution. Compatible tracks, languages, default and forced flags, chapters and supported attachments can be copied. Incompatible tracks can stop the job. IVF remains available for video only.
 - **Stream selection** · Use `--video-stream N`, `--audio-stream N` or `--subtitle-stream N` with an absolute zero-based input stream index. By default the reader chooses the default video or first regular video and attempts to copy all audio and subtitle streams. Use `--video-only` to omit other tracks and chapters. Frame-limited MKV tests with media input require this option.
 
+## Animation speed presets
+
+Animation (`--tune 6`) now supports speed presets **0 through 13** on compatible inputs. Presets 12 and 13 use effective preset 11 on the tested 1080p random-access configuration. The separate research preset −1 also completed a short test. Check the encoder log for the effective preset.
+
+> [!WARNING]
+> **Preset 4 is functional and enabled, but still under development.** Its experimental protection can improve red effects while increasing file size or banding in other scenes. Use preset 6 for the best-tested configuration.
+
+On eligible P4 pictures, Animation lowers the luma Q-index by six for smooth non-reference frames while preserving the chroma target. When a shaded picture contains only neighboring red-effect marks, it keeps the local offsets and applies the extra frame-wide chroma boost only for a sustained group.
+
+In a high-motion test at CRF 28.5 with Uniform protection, P4 improved VMAF and slightly lowered CAMBI against the same build without the P4 adjustment. File size grew 1.66% in that comparison. Against the earlier DigiWorld build before the preset changes, size grew 3.68% and CAMBI increased slightly. The 3% research target is not a file-size guarantee.
+
+Live, Sustained, Half Chroma and static modes 3 and 4 now work beyond preset 6 when their input requirements are met. Full Luma and reference-based CDEF search follow the filter level chosen by the encoder. Short checks across presets establish functional coverage. Quality, memory use and speed still vary by preset and scene.
+
 ## Tune roadmap
 
-- **`--tune 6` · Animation** enables selective luminance protection at strength 25, a 3% estimated budget and Guarded temporal balancing with Safeguard. Eligible 10-bit encodes enable Focus and Relay. The preset 6 Full Luma path remains active under its existing CDEF conditions.
+- **`--tune 6` · Animation** enables selective luminance protection at strength 25, a 3% estimated budget and Guarded temporal balancing with Safeguard. Eligible 10-bit encodes enable Focus and Relay. Full Luma runs when the CDEF search level supports it.
 - **`--tune 7` · Live Action** is reserved and not yet implemented.
 - **`--tune 8` · VHS** is reserved and not yet implemented.
 
@@ -34,7 +47,7 @@ Tune, preset and CRF are independent. The default tune is still 1. Animation acc
 
 ## First episode test
 
-**One Windows x64 PC · 32 GiB installed · CPU only** · The local development build processed a 26-minute 1080p H.264 source at 24000/1001 fps. We used the command above with reduced parallelism for a repeatable memory test.
+**One Windows x64 PC · 32 GiB installed · CPU only** · The earlier preset 6 build, before the input queue and preset updates, processed a 26-minute 1080p H.264 source at 24000/1001 fps. We used the command above with reduced parallelism for a repeatable memory test.
 
 | Measurement | Result |
 | --- | --- |
@@ -43,7 +56,13 @@ Tune, preset and CRF are independent. The default tune is still 1. Animation acc
 | Total job | 41 min 55 s |
 | Throughput | 15.82 FPS during encoding · 14.91 FPS including scan |
 | Peak memory | 2.14 GiB working set · 2.16 GiB private commit |
-| MKV size | 4.68 GiB H.264 source → 1,000.38 MiB AV1 output |
+| Original H.264 MKV | 4.68 GiB including other tracks |
+| **Video only · AV1 IVF** | **282.07 MiB** (295,774,361 bytes) |
+| **Complete output MKV** | **1,000.38 MiB** including both audio and subtitle tracks, chapters and container overhead |
+
+We copied the AV1 video from the completed MKV into an IVF file without re-encoding. Its 37,512 frames contain 295,324,185 bytes of AV1 data, matching the encoder log, plus 450,176 bytes of IVF headers.
+
+Inside the MKV, FFprobe measured 281.57 MiB of AV1 video packets, 684.13 MiB of TrueHD audio across two tracks and 10.00 MiB of PGS subtitles across two tracks. The remaining 24.68 MiB covers Matroska framing and metadata. IVF uses different framing and includes AV1 temporal delimiters.
 
 FFprobe confirmed matching presentation times across both full decodes, five chapters and 161-frame keyframe spacing. The muxer filled missing timestamps in grouped 48 kHz TrueHD packets from the last explicit timestamp and the audio sample count. Compressed packet hashes matched for both audio and both PGS subtitle tracks. FFmpeg also produced matching decoded PCM hashes. The MKV duration field was 1 ms longer. mpv opened the result and completed three seeks using null audio and video outputs.
 
@@ -52,7 +71,7 @@ An external research watchdog collected 10,030 memory samples. No safety thresho
 ## Standalone roadmap
 
 - **Planned development · Recover preset 6 (Medium) encoding FPS.** Our goal is to match stock SVT-AV1 speed while preserving the approved Animation quality improvements. We’ll compare both encoders at the same settings and report encoding FPS separately from total time, including the source scan.
-- Reduce duplicate map storage and decoded frame buffering. Recycle rows only after the last reader finishes. Test ordinary 8 GiB and 16 GiB PCs and a clean Windows installation.
+- The Live reader now normally buffers 12 frames and can temporarily borrow space to finish a pending group. Continue reducing duplicate map storage and measure peak memory on longer encodes. Test ordinary 8 GiB and 16 GiB PCs and a clean Windows installation.
 - Investigate overlapping CPU decoding and analysis with encoding. GPU work is paused. Any future acceleration must reproduce CPU bytes and scores exactly.
 - Validate another full episode, playback on real devices, visual quality and matched stock size. Expand codec and container coverage separately. MP4 output, HEVC input and HDR handling remain outside the tested workflow.
 
@@ -71,7 +90,7 @@ The first three version numbers follow the upstream line. The suffix counts acce
 | 7 | Static backgrounds | Adds Uniform, Refined Large and Large. The two Large modes can lower the quantization index to 8 in qualifying stable, detailed areas. |
 | 8 | Keyframe spacing | Sets a default interval of 161 frames for normal encoding. The raw CLI retains manual control. |
 | 9 | Shade Boost 16 | Assigns a local −16 segmentation offset to faint shading. Selective gates whole intervals. Full still requires qualifying cells. |
-| 10 | Full Luma | Changes preset 6 CDEF filter search. At level 5 it scores every high-bit-depth luma row and samples alternate chroma rows. A separate level 6 rule keeps a local search when both references indicate strong chroma filtering. |
+| 10 | Full Luma | At CDEF level 5 it scores every high-bit-depth luma row. The chroma sampling stride depends on block size and subsampling. A separate level 6 rule keeps a local search when both references indicate strong chroma filtering. |
 | 11 | Sustained Half Chroma | Uses the configured −12 chroma offsets on active pictures and holds them across groups with at least half their frames active. |
 | 12 | Live detection | Detects moving red ridges, checks local brightness edges and protects a detected cell at −24 and the same location in adjacent frames at −12. Overlapping local offsets use the stronger adjustment. Static cells take precedence. |
 | 13 | Native scanner | An AVX2 helper classifies 16×16 source regions and tracks persistence for static and shade maps. |
@@ -94,7 +113,7 @@ Defaults below apply before Animation or a static profile selects its own settin
 | `--luminance-temporal` | 0 | 0 fixed, 1 Guarded with Safeguard, 2 Balanced. Adaptive modes require selective protection and a positive budget. |
 | `--static-background` | 0 | 0 off, 1 reserved (warns and uses 2), 2 Uniform, 3 Refined Large, 4 Large. Mode 4 clears `--mbr`. |
 | `--shade-boost` | 0 | 0 inherits the static mode, 1 selects qualifying intervals, 2 evaluates every interval. |
-| `--half-chroma` | Automatic | Animation Live uses conditional −12 chroma offsets. Set 0 to disable them or 1 with compatible preset 6 Live or 64-pixel ROI input. Use explicit chroma offsets separately. |
+| `--half-chroma` | Automatic | Animation Live uses conditional −12 chroma offsets. Set 0 to disable them or 1 with compatible Live or 64-pixel ROI input. Use explicit chroma offsets separately. |
 | `--live-boundary` | 0 | 1 enables Focus and Relay together on eligible non-reference 10-bit transforms. Animation enables them by default on 10-bit input. |
 
 **Reserved mode** · Selecting `--static-background 1` prints a warning before the source scan and continues with `--static-background 2` (Uniform). Slot 1 has no implementation of its own. Omitting the option still selects mode 0 (off).

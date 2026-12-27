@@ -694,10 +694,11 @@ static void derive_inter_coeff_level(PictureControlSet* pcs) {
 // When the relevant speed features are used, update the filters to use/test for CDEF
 // based on the ref pics' filters.
 static void update_cdef_filters_on_ref_info(PictureControlSet* pcs) {
-    // Keep P6's small local search when both references have a zero first
+    // Keep the level 6 local search when both references have a zero first
     // luma entry but use a strong chroma option elsewhere in their lists.
     // Otherwise preserve the normal fast path. No extra filter candidates.
-    if (pcs->ppcs->enc_mode == ENC_M6 && pcs->ppcs->cdef_level == 6 &&
+    if (pcs->ppcs->cdef_level == 6 &&
+        (pcs->ppcs->enc_mode == ENC_M6 || pcs->scs->static_config.tune == TUNE_ANIMATION) &&
         pcs->ppcs->cdef_search_ctrls.search_best_ref_fs && pcs->slice_type == B_SLICE &&
         pcs->ppcs->ref_list0_count_try && pcs->ppcs->ref_list1_count_try) {
         int supported = 0;
@@ -705,7 +706,7 @@ static void update_cdef_filters_on_ref_info(PictureControlSet* pcs) {
             const EbReferenceObject* ref = (const EbReferenceObject*)pcs->ref_pic_ptr_array[list][0]->object_ptr;
             if (ref->ref_cdef_strengths_num < 2 || ref->ref_cdef_strengths[0][0] != 0)
                 break;
-            for (int i = 1; i < ref->ref_cdef_strengths_num; ++i) {
+            for (uint32_t i = 1; i < ref->ref_cdef_strengths_num; ++i) {
                 if (ref->ref_cdef_strengths[1][i] >= 48) {
                     ++supported;
                     break;

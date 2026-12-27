@@ -4147,6 +4147,11 @@ static void set_param_based_on_input(SequenceControlSet* scs) {
     if (scs->static_config.sframe_dist != 0 || scs->static_config.sframe_posi.sframe_posis) {
         scs->super_block_size = 64;
     }
+    // The static ceiling and boundary relay address one 64x64 superblock per cell.
+    // Other configurations retain the native 64/128 choice for this preset.
+    if (scs->static_config.static_background >= 3 || scs->static_config.live_boundary) {
+        scs->super_block_size = 64;
+    }
     // Set config info related to SB size
     if (scs->super_block_size == 128) {
         scs->seq_header.sb_size      = BLOCK_128X128;
@@ -4869,6 +4874,7 @@ static void copy_api_from_app(SequenceControlSet* scs, EbSvtAv1EncConfiguration*
     scs->static_config.luminance_selective     = config_struct->luminance_selective;
     scs->static_config.luminance_budget        = config_struct->luminance_budget;
     scs->static_config.live_boundary           = config_struct->live_boundary;
+    scs->static_config.half_chroma             = config_struct->half_chroma;
     scs->static_config.luminance_temporal      = config_struct->luminance_temporal;
     scs->static_config.static_background       = config_struct->static_background;
     scs->static_config.shade_boost             = config_struct->shade_boost;
@@ -5124,10 +5130,10 @@ static EbErrorType apply_animation_profile(EbSvtAv1EncConfiguration* cfg) {
     if (animation && cfg->live_roi && !offsets && !(user & SVT_AV1_USER_HALF_CHROMA))
         cfg->half_chroma = true;
     if (cfg->half_chroma) {
-        if ((!animation && cfg->tune != TUNE_PSNR) || cfg->enc_mode != ENC_M6 ||
+        if ((!animation && cfg->tune != TUNE_PSNR) ||
             (!cfg->live_roi && !cfg->enable_roi_map) || cfg->roi_map_block_size != 64 ||
             cfg->rate_control_mode != SVT_AV1_RC_MODE_CQP_OR_CRF || cfg->pass || cfg->lossless) {
-            SVT_ERROR("Half Chroma requires single-pass lossy CRF/CQP, P6, PSNR or Animation and 64-pixel Live/ROI input\n");
+            SVT_ERROR("Half Chroma requires single-pass lossy CRF/CQP, PSNR or Animation and 64-pixel Live/ROI input\n");
             return EB_ErrorBadParameter;
         }
         cfg->key_frame_chroma_qindex_offset = -12;
@@ -5179,9 +5185,9 @@ EB_API EbErrorType svt_av1_enc_set_parameter(EbComponentType*          svt_enc_c
         }
         if (mode == 3 || mode == 4) {
             if (profile.source_width != 1920 || profile.source_height != 1080 ||
-                profile.superres_mode || profile.resize_mode || profile.enc_mode != 6 ||
+                profile.superres_mode || profile.resize_mode ||
                 profile.pred_structure != RANDOM_ACCESS) {
-                SVT_ERROR("Static map requires preset 6, random access, 1920x1080, no resize or superres\n");
+                SVT_ERROR("Static map requires random access, 1920x1080, no resize or superres\n");
                 return EB_ErrorBadParameter;
             }
             // One immutable byte per 64x64 block, in display order.

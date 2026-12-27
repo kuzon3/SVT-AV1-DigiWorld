@@ -2174,9 +2174,11 @@ void svt_aom_sig_deriv_multi_processes_default(SequenceControlSet* scs, PictureP
     }
     set_cdef_search_controls(pcs, cdef_search_level);
     pcs->cdef_level = cdef_search_level;
-    // Reinvest part of the level 5 search by testing alternate rows.
-    // Filter application itself stays at full resolution.
-    if (enc_mode == ENC_M6 && cdef_search_level == 5)
+    // Keep all rows on slower presets and retain native level 7 reference reuse.
+    // Level 5 starts at a two-row stride. High-bit-depth luma and 4x4
+    // chroma use all rows after the per-plane limits in cdef_seg_search.
+    if (cdef_search_level == 5 &&
+        (enc_mode == ENC_M6 || (enc_mode > ENC_M6 && scs->static_config.tune == TUNE_ANIMATION)))
         pcs->cdef_search_ctrls.subsampling_factor = 2;
 
     uint8_t cdef_recon_level = 0;

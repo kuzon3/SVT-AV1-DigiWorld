@@ -544,12 +544,24 @@ void svt_av1_rc_calc_qindex_crf_cqp(PictureControlSet* pcs, SequenceControlSet* 
     // Conditional Half Chroma is shared by Animation and the original PSNR recipe.
     // Use this picture's ROI event, including hidden references. Never carry state in coding order.
     const bool gate = scs->static_config.enable_roi_map && scs->static_config.roi_map_block_size == 64 &&
-        scs->static_config.enc_mode == ENC_M6 &&
+        // Keep the historical P6 offset recipe, but do not reinterpret manual
+        // chroma offsets on other presets as the Half Chroma switch.
+        (scs->static_config.half_chroma || scs->static_config.enc_mode == ENC_M6) &&
         (scs->static_config.tune == TUNE_PSNR || scs->static_config.tune == TUNE_ANIMATION) &&
         configured_chroma == -12 && scs->static_config.key_frame_chroma_qindex_offset == -12;
     const SvtAv1RoiMapEvt* roi = gate ? ppcs->roi_map_evt : NULL;
+    const bool animation_p4 = gate && scs->static_config.enc_mode == ENC_M4 &&
+        scs->static_config.tune == TUNE_ANIMATION;
     if (roi && roi->live_decide) {
-        if (roi->live_active || roi->live_decide(roi->live_group))
+        // P4 keeps the local offsets on shaded, adjacent-only pictures. Apply the
+        // extra frame-wide chroma offset there only for a sustained group.
+        bool shaded_neighbor = false;
+        if (animation_p4 && roi->live_active && roi->retain_shade && roi->max_seg_id >= 0 &&
+            roi->seg_qp[roi->max_seg_id] > -24) {
+            for (int j = 0; j <= roi->max_seg_id; ++j)
+                shaded_neighbor |= roi->seg_qp[j] == -16;
+        }
+        if ((roi->live_active && !shaded_neighbor) || roi->live_decide(roi->live_group))
             chroma_qindex += configured_chroma;
         else if (!roi->retain_shade)
             ppcs->roi_map_evt = NULL;
@@ -565,6 +577,21 @@ void svt_av1_rc_calc_qindex_crf_cqp(PictureControlSet* pcs, SequenceControlSet* 
         chroma_qindex -= CLIP3(0, 16, new_qindex / 2 - 14);
     }
     chroma_qindex = clamp_qindex(scs, chroma_qindex);
+
+    // On the 30 x 17 grid, protect disposable pictures with at least 5% smooth,
+    // non-flat blocks. Keep the absolute chroma target computed above.
+    if (animation_p4 && !ppcs->is_ref && !ppcs->is_overlay && !frame_is_intra_only(ppcs) &&
+        !scs->static_config.max_bit_rate && ppcs->variance && ppcs->b64_total_count == 30 * 17 &&
+        scs->sb_size == 64 && new_qindex > 32) {
+        int smooth = 0;
+        for (int b = 0; b < 30 * 17; ++b) {
+            const int v = ppcs->variance[b][ME_TIER_ZERO_PU_64x64];
+            if (v >= 1 && v <= 64 && ++smooth >= 26) {
+                new_qindex = clamp_qindex(scs, new_qindex - 6);
+                break;
+            }
+        }
+    }
 
     // Calculate chroma delta q for Cb and Cr
     q_params->delta_q_dc[1] = q_params->delta_q_ac[1] = CLIP3(-64, 63, chroma_qindex - new_qindex);

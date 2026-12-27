@@ -774,7 +774,7 @@ static void convert_input_bit_depth(EbConfig* app_cfg, const EbSvtIOFormat* src)
 #include <intrin.h>
 #include <immintrin.h>
 #include <process.h>
-enum { RD_GOP=161, RD_SLOTS=192, RD_CELLS=510, RD_W=960, RD_H=540, RD_BYTES=1920*1080*3 };
+enum { RD_GOP=161, RD_SLOTS=12, RD_CELLS=510, RD_W=960, RD_H=540, RD_BYTES=1920*1080*3 };
 typedef struct {
     SvtAv1RoiMapEvt event;
     uint8_t ids[RD_CELLS];
@@ -786,6 +786,12 @@ typedef struct {
     size_t align;
     size_t offset;
     uint8_t *ring;
+    // Streamed input normally uses RD_SLOTS pictures. A stalled group may
+    // temporarily use up to RD_GOP in flight, including the regular pool.
+    uint8_t *overflow[RD_GOP];
+    SRWLOCK queue_lock;
+    CONDITION_VARIABLE space;
+    int consumed, borrowed, peak_borrowed;
     RedRecord *records;
     struct RedGroup *groups;
     SvtAv1RoiMap map;
@@ -801,14 +807,23 @@ static void rd_fail(const char *msg) {
     exit(EXIT_FAILURE);
 }
 // Send each immutable row to SVT as soon as the two-frame lookahead is complete.
-// Only rate control on empty rows needs the eventual group decision. The reader
-// can always finish a full 161-frame group inside the 192-slot stream buffer.
+// Rate control can be waiting for the group while the encoder holds all
+// regular input slots. Let the reader finish just that group's decision.
 typedef struct RedGroup {
     HANDLE event;
+    LiveRed *reader;
+    bool requested;
     int hold;
 } RedGroup;
 static int rd_decide(void *arg) {
     RedGroup *g=arg;
+    LiveRed *d=g->reader;
+    if(d->ring && WaitForSingleObject(g->event,20)==WAIT_TIMEOUT) {
+        AcquireSRWLockExclusive(&d->queue_lock);
+        g->requested=true;
+        WakeConditionVariable(&d->space);
+        ReleaseSRWLockExclusive(&d->queue_lock);
+    }
     if (WaitForSingleObject(g->event,60000)!=WAIT_OBJECT_0) rd_fail("group decision timeout");
     return g->hold;
 }
@@ -920,8 +935,47 @@ static int rd_finalize(LiveRed *d,int base,int j,int n) {
         e->live_audit=(uint8_t)(d->dump!=NULL);
         return core+ring>0;
 }
+static bool rd_acquire(LiveRed *d,int i,bool decided) {
+    RedGroup *g=&d->groups[i/RD_GOP];
+    AcquireSRWLockExclusive(&d->queue_lock);
+    while(!InterlockedCompareExchange(&d->stop,0,0)) {
+        const int pending=i-d->consumed;
+        if(pending<RD_SLOTS) break;
+        if(!decided && g->requested && pending<RD_GOP) {
+            // No regular slot can be reused until its picture has been sent.
+            uint8_t *p=malloc(RD_BYTES);
+            if(!p) rd_fail("temporary picture allocation");
+            d->overflow[i%RD_GOP]=p;
+            if(++d->borrowed>d->peak_borrowed) d->peak_borrowed=d->borrowed;
+            break;
+        }
+        if(!SleepConditionVariableSRW(&d->space,&d->queue_lock,INFINITE,0))
+            rd_fail("wait for input space");
+    }
+    ReleaseSRWLockExclusive(&d->queue_lock);
+    return !InterlockedCompareExchange(&d->stop,0,0);
+}
+
+static void rd_release(LiveRed *d) {
+    // FIFO retirement after send_picture. The scanner has already read the
+    // next two pictures (or drained the group) before publishing this one.
+    AcquireSRWLockExclusive(&d->queue_lock);
+    uint8_t **extra=&d->overflow[d->consumed%RD_GOP];
+    if(*extra) {
+        free(*extra);
+        *extra=NULL;
+        --d->borrowed;
+    }
+    ++d->consumed;
+    WakeConditionVariable(&d->space);
+    ReleaseSRWLockExclusive(&d->queue_lock);
+}
+
 static const uint8_t *rd_pic(LiveRed *d,int i) {
-    if(!d->mapping) return d->ring+(size_t)(i%RD_SLOTS)*RD_BYTES;
+    if(!d->mapping) {
+        uint8_t *extra=d->overflow[i%RD_GOP];
+        return extra?extra:d->ring+(size_t)(i%RD_SLOTS)*RD_BYTES;
+    }
     size_t start=d->offset+(size_t)(i-i%RD_GOP)*(RD_BYTES+6);
     return d->view[(i/RD_GOP)%2]+(start%d->align)+(size_t)(i%RD_GOP)*(RD_BYTES+6)+6;
 }
@@ -950,7 +1004,7 @@ static unsigned __stdcall rd_worker(void *opaque) {
         bool decided=false;
         for(int j=0;j<count+2;++j) {
             if(j<count) {
-            if(!d->mapping && WaitForSingleObject(d->room,INFINITE)!=WAIT_OBJECT_0) rd_fail("room semaphore");
+            if(!d->mapping && !rd_acquire(d,base+j,decided)) return 0;
             if(InterlockedCompareExchange(&d->stop,0,0)) return 0;
             int idx=base+j;
             const uint8_t *p=rd_pic(d,idx);
@@ -1013,8 +1067,7 @@ static bool rd_supported(const EbConfig* cfg) {
         cfg->input_padded_height == 1080 && cfg->config.roi_map_block_size == 64 &&
         cfg->buffered_input == -1 && !cfg->frames_to_be_skipped &&
         cfg->frames_to_be_encoded > 0 && cfg->frames_to_be_encoded <= 1000000 &&
-        !cfg->config.multiply_keyint && cfg->config.intra_period_length == RD_GOP - 1 &&
-        cfg->config.enc_mode == ENC_M6;
+        !cfg->config.multiply_keyint && cfg->config.intra_period_length == RD_GOP - 1;
 }
 
 // Decide before the normal file mapping is opened. An explicit ROI source always wins.
@@ -1028,7 +1081,7 @@ void configure_animation_reader(EbConfig* cfg) {
     if (!rd_supported(cfg) || cfg->config.pred_structure != RANDOM_ACCESS ||
         cfg->config.superres_mode || cfg->config.resize_mode || cfg->config.intra_refresh_type != 2 ||
         cfg->config.aq_mode != 2) {
-        fprintf(stderr, "Animation: automatic Live inactive. Requires P6, fixed closed GOP 161, random access, "
+        fprintf(stderr, "Animation: automatic Live inactive. Requires fixed closed GOP 161, random access, "
                 "AQ 2, AVX2, 1920x1080 10-bit 4:2:0 input with known length (-n for pipes), "
                 "64-pixel ROI, no skip, buffering, resize or superres.\n");
         return;
@@ -1040,7 +1093,7 @@ void configure_animation_reader(EbConfig* cfg) {
 
 void rd_begin(EbConfig *cfg) {
     if (!rd_supported(cfg) || cfg->mmap.enable)
-        rd_fail("requires AVX2, 1080p10 420 input, known frame count, keyint 161 and P6");
+        rd_fail("requires AVX2, 1080p10 420 input, known frame count and keyint 161");
     LiveRed *d=calloc(1,sizeof(*d));
     if(!d) rd_fail("state allocation");
     cfg->live_red_state=d;
@@ -1058,6 +1111,7 @@ void rd_begin(EbConfig *cfg) {
     d->groups=calloc((size_t)ng,sizeof(*d->groups));
     if(!d->groups) rd_fail("group allocation");
     for(int i=0;i<ng;++i) {
+        d->groups[i].reader=d;
         d->groups[i].event=CreateEvent(NULL,TRUE,FALSE,NULL);
         if(!d->groups[i].event) rd_fail("group event");
     }
@@ -1072,9 +1126,10 @@ void rd_begin(EbConfig *cfg) {
     }
     d->ready=CreateSemaphore(NULL,0,d->n,NULL);
     bool is_disk=d->file!=stdin && !cfg->input_file_is_fifo;
-    d->room=CreateSemaphore(NULL,is_disk?0:RD_SLOTS,RD_SLOTS,NULL);
-    if(!d->ready || !d->room) rd_fail("semaphore allocation");
+    if(!d->ready) rd_fail("ready semaphore allocation");
     if(is_disk) {
+        d->room=CreateSemaphore(NULL,0,2,NULL);
+        if(!d->room) rd_fail("mapping semaphore allocation");
         HANDLE fh=(HANDLE)_get_osfhandle(_fileno(d->file));
         LARGE_INTEGER size;
         d->offset=(size_t)_ftelli64(d->file);
@@ -1086,6 +1141,8 @@ void rd_begin(EbConfig *cfg) {
         GetSystemInfo(&info);
         d->align=info.dwAllocationGranularity;
     } else {
+        InitializeSRWLock(&d->queue_lock);
+        InitializeConditionVariable(&d->space);
         d->ring=malloc((size_t)RD_SLOTS*RD_BYTES);
         if(!d->ring) rd_fail("ring allocation");
     }
@@ -1109,14 +1166,22 @@ void rd_finish(EbConfig *cfg) {
     LiveRed *d=cfg->live_red_state;
     if(!d) return;
     InterlockedExchange(&d->stop,1);
-    ReleaseSemaphore(d->room,1,NULL);
+    if(d->ring) {
+        AcquireSRWLockExclusive(&d->queue_lock);
+        WakeConditionVariable(&d->space);
+        ReleaseSRWLockExclusive(&d->queue_lock);
+    } else ReleaseSemaphore(d->room,1,NULL);
     if(WaitForSingleObject(d->thread,5000)!=WAIT_OBJECT_0) rd_fail("reader shutdown");
     fprintf(stderr,"\nLiveRed frames=%d scan_ms=%.3f first_group_ms=%.3f\n",d->n,
             1000.0*d->ticks/d->frequency.QuadPart,1000.0*d->first/d->frequency.QuadPart);
     if(d->dump && fclose(d->dump)) rd_fail("audit write");
     for(int i=0;i<2;++i) if(d->view[i]) UnmapViewOfFile(d->view[i]);
     if(d->mapping) CloseHandle(d->mapping);
-    CloseHandle(d->room);
+    if(d->room) CloseHandle(d->room);
+    if(d->ring) {
+        fprintf(stderr,"LivePool slots=%d peak_extra=%d\n",RD_SLOTS,d->peak_borrowed);
+        for(int i=0;i<RD_GOP;++i) free(d->overflow[i]);
+    }
     CloseHandle(d->ready);
     CloseHandle(d->thread);
     free(d->records);
@@ -1226,7 +1291,10 @@ void process_input_buffer(EncChannel* channel) {
             if (app_cfg->live_red) {
                 LiveRed *d = app_cfg->live_red_state;
                 *(EbSvtIOFormat*)orig_buffer = rd_original;
-                if ((d->ring || app_cfg->processed_frame_count % RD_GOP == 0 || app_cfg->processed_frame_count == (uint64_t)d->n) && !ReleaseSemaphore(d->room,1,NULL)) rd_fail("release frame");
+                if(d->ring) rd_release(d);
+                else if ((app_cfg->processed_frame_count % RD_GOP == 0 ||
+                          app_cfg->processed_frame_count == (uint64_t)d->n) &&
+                         !ReleaseSemaphore(d->room,1,NULL)) rd_fail("release mapping");
             }
             header_ptr->p_buffer     = orig_buffer;
             header_ptr->n_filled_len = orig_filled_len;
