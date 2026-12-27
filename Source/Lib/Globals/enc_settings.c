@@ -663,10 +663,22 @@ EbErrorType svt_av1_verify_settings(SequenceControlSet* scs) {
         return_error = EB_ErrorBadParameter;
     }
 
-    // pred_struct: IQ -> ALL_INTRA and LOW_DELAY only (RA not supported); LOW_DELAY is experimental
+    // Native IQ normally rejects random access. Only opt in for explicit DigiWorld
+    // tools, since TPL and the static ceilings need random-access pictures.
     if (config->tune == TUNE_IQ && config->pred_structure == RANDOM_ACCESS) {
-        SVT_ERROR("Tune IQ only supports all-intra and low delay (experimental) prediction structures\n");
-        return_error = EB_ErrorBadParameter;
+        const bool requested = config->luminance_protection || config->static_background || config->shade_boost ||
+            config->live_roi || config->live_boundary || config->half_chroma || config->auto_tiling;
+        if (!requested || config->pass || config->lossless || config->rate_control_mode != SVT_AV1_RC_MODE_CQP_OR_CRF) {
+            SVT_ERROR("Tune IQ only supports all-intra or low delay by default. Random access requires an enabled "
+                      "DigiWorld control and single-pass lossy CRF/CQP.\n");
+            return_error = EB_ErrorBadParameter;
+        } else {
+            SVT_WARN("Tune IQ with DigiWorld random access is experimental\n");
+        }
+    }
+    if (config->tune >= TUNE_PSNR && config->tune <= TUNE_VMAF && config->luminance_protection &&
+        (config->pred_structure != RANDOM_ACCESS || config->aq_mode == 0)) {
+        SVT_WARN("TPL luminance protection is inactive without random access and adaptive quantization.\n");
     }
     if (config->tune == TUNE_IQ && config->pred_structure == LOW_DELAY) {
         SVT_WARN("Tune IQ with low delay prediction structure is experimental\n");

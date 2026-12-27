@@ -1072,23 +1072,26 @@ static bool rd_supported(const EbConfig* cfg) {
 
 // Decide before the normal file mapping is opened. An explicit ROI source always wins.
 void configure_animation_reader(EbConfig* cfg) {
-    if (cfg->config.tune != SVT_AV1_TUNE_ANIMATION || cfg->live_red)
+    const bool animation = cfg->config.tune == SVT_AV1_TUNE_ANIMATION;
+    const bool manual_half = cfg->config.tune >= 1 && cfg->config.tune < SVT_AV1_TUNE_ANIMATION &&
+        cfg->config.half_chroma;
+    if ((!animation && !manual_half) || cfg->live_red)
         return;
     if (cfg->roi_map_file) {
-        fprintf(stderr, "Animation: using the supplied ROI map instead of automatic Live.\n");
+        if (animation) fprintf(stderr, "Animation: using the supplied ROI map instead of automatic Live.\n");
         return;
     }
     if (!rd_supported(cfg) || cfg->config.pred_structure != RANDOM_ACCESS ||
         cfg->config.superres_mode || cfg->config.resize_mode || cfg->config.intra_refresh_type != 2 ||
         cfg->config.aq_mode != 2) {
-        fprintf(stderr, "Animation: automatic Live inactive. Requires fixed closed GOP 161, random access, "
+        fprintf(stderr, "%s: automatic Live inactive. Requires fixed closed GOP 161, random access, "
                 "AQ 2, AVX2, 1920x1080 10-bit 4:2:0 input with known length (-n for pipes), "
-                "64-pixel ROI, no skip, buffering, resize or superres.\n");
+                "64-pixel ROI, no skip, buffering, resize or superres.\n", animation ? "Animation" : "Half Chroma");
         return;
     }
     cfg->live_red = 1;
     cfg->mmap.allow = false;
-    fprintf(stderr, "Animation: Live enabled with Sustained detection.\n");
+    fprintf(stderr, "%s: Live enabled with Sustained detection.\n", animation ? "Animation" : "Half Chroma");
 }
 
 void rd_begin(EbConfig *cfg) {

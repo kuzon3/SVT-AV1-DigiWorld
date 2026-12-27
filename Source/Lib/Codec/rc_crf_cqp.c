@@ -541,17 +541,19 @@ void svt_av1_rc_calc_qindex_crf_cqp(PictureControlSet* pcs, SequenceControlSet* 
     const int32_t configured_chroma = frame_is_intra_only(ppcs)
         ? scs->static_config.key_frame_chroma_qindex_offset
         : scs->static_config.chroma_qindex_offsets[pcs->temporal_layer_index];
-    // Conditional Half Chroma is shared by Animation and the original PSNR recipe.
+    // Only a requested Half Chroma adjustment follows the ROI on tunes 2 through 5.
     // Use this picture's ROI event, including hidden references. Never carry state in coding order.
     const bool gate = scs->static_config.enable_roi_map && scs->static_config.roi_map_block_size == 64 &&
         // Keep the historical P6 offset recipe, but do not reinterpret manual
         // chroma offsets on other presets as the Half Chroma switch.
-        (scs->static_config.half_chroma || scs->static_config.enc_mode == ENC_M6) &&
-        (scs->static_config.tune == TUNE_PSNR || scs->static_config.tune == TUNE_ANIMATION) &&
+        (scs->static_config.half_chroma ||
+         (scs->static_config.enc_mode == ENC_M6 &&
+          (scs->static_config.tune == TUNE_PSNR || scs->static_config.tune == TUNE_ANIMATION))) &&
         configured_chroma == -12 && scs->static_config.key_frame_chroma_qindex_offset == -12;
     const SvtAv1RoiMapEvt* roi = gate ? ppcs->roi_map_evt : NULL;
     const bool animation_p4 = gate && scs->static_config.enc_mode == ENC_M4 &&
         scs->static_config.tune == TUNE_ANIMATION;
+    bool apply_chroma = true;
     if (roi && roi->live_decide) {
         // P4 keeps the local offsets on shaded, adjacent-only pictures. Apply the
         // extra frame-wide chroma offset there only for a sustained group.
@@ -561,16 +563,23 @@ void svt_av1_rc_calc_qindex_crf_cqp(PictureControlSet* pcs, SequenceControlSet* 
             for (int j = 0; j <= roi->max_seg_id; ++j)
                 shaded_neighbor |= roi->seg_qp[j] == -16;
         }
-        if ((roi->live_active && !shaded_neighbor) || roi->live_decide(roi->live_group))
-            chroma_qindex += configured_chroma;
-        else if (!roi->retain_shade)
+        apply_chroma = (roi->live_active && !shaded_neighbor) || roi->live_decide(roi->live_group);
+        if (!apply_chroma && !roi->retain_shade)
             ppcs->roi_map_evt = NULL;
     } else if (gate && (!roi || (!roi->hold_chroma && roi->max_seg_id == 0 && roi->seg_qp[0] == 0))) {
         // The normal AQ path runs immediately after this call. Do not modify the shared map.
         ppcs->roi_map_evt = NULL;
-    } else {
-        chroma_qindex += configured_chroma;
+        apply_chroma = false;
     }
+    // An empty manual Live event would still turn on segmentation. Drop it only
+    // on this picture when conditional chroma is off. Keep user and shade maps.
+    if (!gate && scs->static_config.tune >= TUNE_PSNR && scs->static_config.tune <= TUNE_VMAF &&
+        scs->static_config.live_roi && ppcs->roi_map_evt && ppcs->roi_map_evt->live_decide &&
+        !ppcs->roi_map_evt->live_active && !ppcs->roi_map_evt->retain_shade &&
+        ppcs->roi_map_evt->max_seg_id == 0 && ppcs->roi_map_evt->seg_qp[0] == 0)
+        ppcs->roi_map_evt = NULL;
+    const int active_chroma = apply_chroma ? configured_chroma : 0;
+    chroma_qindex += active_chroma;
 
     if (scs->static_config.tune == TUNE_IQ) {
         // Constant chroma boost with gradual ramp-down for very high qindex levels
@@ -597,10 +606,8 @@ void svt_av1_rc_calc_qindex_crf_cqp(PictureControlSet* pcs, SequenceControlSet* 
     q_params->delta_q_dc[1] = q_params->delta_q_ac[1] = CLIP3(-64, 63, chroma_qindex - new_qindex);
     q_params->delta_q_dc[2] = q_params->delta_q_ac[2] = CLIP3(-64, 63, chroma_qindex - new_qindex);
     if (scs->static_config.tune == TUNE_VMAF) {
-        const int   cfg_offset         = frame_is_intra_only(ppcs)
-            ? scs->static_config.key_frame_chroma_qindex_offset
-            : scs->static_config.chroma_qindex_offsets[pcs->temporal_layer_index];
-        const int   base_chroma_offset = cfg_offset;
+        // Keep VMAF sharpening independent of whether this frame qualified for Half Chroma.
+        const int   base_chroma_offset = active_chroma;
         const float norm               = (float)ppcs->vmaf_sharpening_amount / 32768.0f;
         float       qp_scale           = (float)new_qindex / 128.0f;
         if (qp_scale < 0.5f) {

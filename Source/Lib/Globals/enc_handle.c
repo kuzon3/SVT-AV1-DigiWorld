@@ -4864,6 +4864,7 @@ static void copy_api_from_app(SequenceControlSet* scs, EbSvtAv1EncConfiguration*
     }
     scs->static_config.startup_mg_size    = config_struct->startup_mg_size;
     scs->static_config.startup_qp_offset  = config_struct->startup_qp_offset;
+    scs->static_config.live_roi           = config_struct->live_roi;
     scs->static_config.enable_roi_map     = config_struct->enable_roi_map;
     scs->static_config.roi_map_block_size = config_struct->roi_map_block_size;
 
@@ -5094,7 +5095,7 @@ static EbErrorType prepare_shade_map(EncodeContext *ctx, EbSvtAv1EncConfiguratio
 
 
 // Resolve the tune on a private copy, once all command-line and API options are known.
-static EbErrorType apply_animation_profile(EbSvtAv1EncConfiguration* cfg) {
+static EbErrorType apply_digiworld_profile(EbSvtAv1EncConfiguration* cfg) {
     const uint8_t user = cfg->animation_user_opts;
     const bool animation = cfg->tune == TUNE_ANIMATION;
     if (animation) {
@@ -5102,6 +5103,10 @@ static EbErrorType apply_animation_profile(EbSvtAv1EncConfiguration* cfg) {
             SVT_ERROR("Animation requires single-pass lossy CRF/CQP\n");
             return EB_ErrorBadParameter;
         }
+    }
+    // Static profiles and Animation share defaults. Explicit settings win regardless
+    // of argument order, including an explicit zero for a prerequisite of Guarded.
+    if (animation || (cfg->static_background && cfg->tune >= TUNE_PSNR && cfg->tune <= TUNE_VMAF)) {
         if (!(user & SVT_AV1_USER_LUMA))
             cfg->luminance_protection = true;
         if (!(user & SVT_AV1_USER_STRENGTH) && cfg->luminance_strength == 100)
@@ -5114,7 +5119,7 @@ static EbErrorType apply_animation_profile(EbSvtAv1EncConfiguration* cfg) {
         if (!(user & SVT_AV1_USER_TEMPORAL) && !cfg->luminance_temporal &&
             cfg->luminance_protection && cfg->luminance_selective && cfg->luminance_budget)
             cfg->luminance_temporal = 1;
-        if (!(user & SVT_AV1_USER_BOUNDARY) && !cfg->live_boundary && cfg->encoder_bit_depth == EB_TEN_BIT)
+        if (animation && !(user & SVT_AV1_USER_BOUNDARY) && !cfg->live_boundary && cfg->encoder_bit_depth == EB_TEN_BIT)
             cfg->live_boundary = 1;
     }
 
@@ -5130,10 +5135,10 @@ static EbErrorType apply_animation_profile(EbSvtAv1EncConfiguration* cfg) {
     if (animation && cfg->live_roi && !offsets && !(user & SVT_AV1_USER_HALF_CHROMA))
         cfg->half_chroma = true;
     if (cfg->half_chroma) {
-        if ((!animation && cfg->tune != TUNE_PSNR) ||
+        if (cfg->tune < TUNE_PSNR || cfg->tune > TUNE_ANIMATION ||
             (!cfg->live_roi && !cfg->enable_roi_map) || cfg->roi_map_block_size != 64 ||
             cfg->rate_control_mode != SVT_AV1_RC_MODE_CQP_OR_CRF || cfg->pass || cfg->lossless) {
-            SVT_ERROR("Half Chroma requires single-pass lossy CRF/CQP, PSNR or Animation and 64-pixel Live/ROI input\n");
+            SVT_ERROR("Half Chroma requires single-pass lossy CRF/CQP, tune 1-6 and 64-pixel Live/ROI input\n");
             return EB_ErrorBadParameter;
         }
         cfg->key_frame_chroma_qindex_offset = -12;
@@ -5154,7 +5159,7 @@ EB_API EbErrorType svt_av1_enc_set_parameter(EbComponentType*          svt_enc_c
     SequenceControlSet* scs        = enc_handle->scs_instance->scs;
 
     EbSvtAv1EncConfiguration profile = *config_struct;
-    const EbErrorType profile_status = apply_animation_profile(&profile);
+    const EbErrorType profile_status = apply_digiworld_profile(&profile);
     if (profile_status != EB_ErrorNone) return profile_status;
     if (profile.static_background) {
         // Direct API callers bypass the application's pre-scan normalization.
@@ -5169,8 +5174,8 @@ EB_API EbErrorType svt_av1_enc_set_parameter(EbComponentType*          svt_enc_c
             SVT_ERROR("Static background requires mode 2, 3 or 4 and single-pass CRF with AQ 2, no ROI\n");
             return EB_ErrorBadParameter;
         }
-        // Legacy static modes keep their fixed policy. Animation already resolved explicit overrides.
-        if (profile.tune != TUNE_ANIMATION) {
+        // Leave the legacy tune 0 policy unchanged.
+        if (profile.tune == TUNE_VQ) {
             profile.luminance_protection = true;
             profile.luminance_selective = true;
             profile.luminance_strength = 25;

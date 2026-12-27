@@ -6,6 +6,8 @@ DigiWorld is an experimental [SVT-AV1](https://github.com/AOMediaCodec/SVT-AV1/t
 
 **Animation is available in the development build.** One command can read a compatible MKV or MP4, encode 10-bit AV1 and write an MKV with the original audio, subtitles and chapters. The application uses four FFmpeg DLLs alongside the executable. It runs without Python, batch launchers, an installed FFmpeg command or a dedicated GPU.
 
+**[Manual controls for tunes 1–5](Manual-controls.md)** let you keep the selected tune and opt into DigiWorld features individually. Tune 1 remains the default. The guide includes a command example and the requirements for each control.
+
 **Full-episode support is still planned for release.** One complete episode passed 29 technical checks. The maintainer completed the first visual review. A matched stock comparison and a second episode are still pending.
 
 [Getting started](#getting-started) · [Speed presets](#animation-speed-presets) · [Tunes](#tune-roadmap) · [Episode test](#first-episode-test) · [Roadmap](#standalone-roadmap) · [Feature history](#all-16-changes) · [Controls](#controls) · [Benchmarks](#anime-benchmarks) · [Boundary test](#boundary-protection-experiment) · [Credits](#credits)
@@ -39,6 +41,7 @@ Live, Sustained, Half Chroma and static modes 3 and 4 now work beyond preset 6 w
 
 ## Tune roadmap
 
+- **Tunes 1–5** support manual overrides for tiling, luminance, static backgrounds, shading, Half Chroma and boundary protection. **Tune 3 (IQ) with random access is experimental** and requires an enabled DigiWorld control. The automatic Animation profile and provisional P4 adjustment remain exclusive to tune 6.
 - **`--tune 6` · Animation** enables selective luminance protection at strength 25, a 3% estimated budget and Guarded temporal balancing with Safeguard. Eligible 10-bit encodes enable Focus and Relay. Full Luma runs when the CDEF search level supports it.
 - **`--tune 7` · Live Action** is reserved and not yet implemented.
 - **`--tune 8` · VHS** is reserved and not yet implemented.
@@ -113,12 +116,12 @@ Defaults below apply before Animation or a static profile selects its own settin
 | `--luminance-temporal` | 0 | 0 fixed, 1 Guarded with Safeguard, 2 Balanced. Adaptive modes require selective protection and a positive budget. |
 | `--static-background` | 0 | 0 off, 1 reserved (warns and uses 2), 2 Uniform, 3 Refined Large, 4 Large. Mode 4 clears `--mbr`. |
 | `--shade-boost` | 0 | 0 inherits the static mode, 1 selects qualifying intervals, 2 evaluates every interval. |
-| `--half-chroma` | Automatic | Animation Live uses conditional −12 chroma offsets. Set 0 to disable them or 1 with compatible Live or 64-pixel ROI input. Use explicit chroma offsets separately. |
+| `--half-chroma` | Off on tunes 1–5 | Set 1 to start Live on compatible input or use a supplied 64-pixel ROI. Animation Live enables conditional −12 chroma offsets by default. Set 0 to disable them. Use explicit chroma offsets separately. |
 | `--live-boundary` | 0 | 1 enables Focus and Relay together on eligible non-reference 10-bit transforms. Animation enables them by default on 10-bit input. |
 
 **Reserved mode** · Selecting `--static-background 1` prints a warning before the source scan and continues with `--static-background 2` (Uniform). Slot 1 has no implementation of its own. Omitting the option still selects mode 0 (off).
 
-Static modes use selective luminance at strength 25, budget 3 and Guarded temporal balancing. Animation honors explicit overrides. Modes 2 and 3 inherit Selective Shade, and mode 4 inherits Full Shade. The integrated reader prepares the maps in memory. An external ROI replaces automatic Live.
+Static modes use selective luminance at strength 25, budget 3 and Guarded temporal balancing. Tunes 1–6 honor explicit luminance overrides, including zero values. Modes 2 and 3 inherit Selective Shade, and mode 4 inherits Full Shade. The integrated reader prepares the maps in memory. An external ROI replaces automatic Live and cannot be combined with static or shade maps.
 
 ## Anime benchmarks
 

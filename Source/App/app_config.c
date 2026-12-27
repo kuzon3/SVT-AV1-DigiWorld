@@ -1007,10 +1007,10 @@ ConfigDescription config_entry_specific[] = {
     {LUMINANCE_STRENGTH_TOKEN, "Strength of enabled luminance protection in percent, default is 100 [1-100]"},
     {LUMINANCE_SELECTIVE_TOKEN, "Fade enabled luminance protection from mean Y 48 to 128, default is 0 [0-1]"},
     {LUMINANCE_BUDGET_TOKEN, "Estimated extra rate allowed per protected frame in percent, 0 disables the limit [0-100]"},
-    {HALF_CHROMA_TOKEN, "Conditional -12 chroma offsets [0-1], on by default with Animation Live. Requires 64-pixel Live/ROI"},
+    {HALF_CHROMA_TOKEN, "Conditional -12 chroma offsets [0-1]. Tunes 1-5 opt in with 1, Animation Live defaults on. Uses compatible Live or a 64-pixel ROI"},
     {LIVE_BOUNDARY_TOKEN, "Focus + Relay V edge protection [0-1], on by default for 10-bit single-pass Animation CRF/CQP"},
     {LUMINANCE_TEMPORAL_TOKEN, "Selective budget policy, 0 fixed (default), 1 Guarded, 2 Balanced"},
-    {STATIC_BACKGROUND_TOKEN, "0 disabled (default), 1 reserved (warns and uses 2), 2 Uniform, 3 Refined Large, 4 Large (ignores --mbr). 3/4 use a static map"},
+    {STATIC_BACKGROUND_TOKEN, "0 disabled (default), 1 reserved (warns and uses 2), 2 Uniform, 3 Refined Large, 4 Large (ignores --mbr). Tunes 1-6 honor manual luminance overrides"},
     {SHADE_BOOST_TOKEN, "0 no override (default), 1 Selective, 2 Full. Static 0 off, 2/3 Selective, 4 Full. Uses a shade map when active"},
 
     // DLF
@@ -1035,7 +1035,7 @@ ConfigDescription config_entry_specific[] = {
     // --- end: ALTREF_FILTERING_SUPPORT
     {TUNE_TOKEN,
      "Optimize the encoding process for different desired outcomes [0 = VQ, 1 = PSNR, 2 = SSIM, 3 = IQ (Image "
-     "Quality), 4 = MS_SSIM (MS_SSIM and SSIMULACRA2 optimized mode), 5 = VMAF, 6 = Animation], default is 1 [0-6]. Animation uses Guarded luminance and automatic Live on compatible 1080p10 input"},
+     "Quality), 4 = MS_SSIM (MS_SSIM and SSIMULACRA2 optimized mode), 5 = VMAF, 6 = Animation], default is 1 [0-6]. Animation uses Guarded luminance and automatic Live on compatible 1080p10 input. IQ random access with DigiWorld controls is experimental"},
     // MD Parameters
     {SCREEN_CONTENT_TOKEN,
      "Set screen content detection level, default is 2 [0: off, 1: on, 2: content adaptive, 3: content adaptive "
