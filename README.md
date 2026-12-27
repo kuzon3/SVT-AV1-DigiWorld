@@ -6,7 +6,7 @@ DigiWorld is an experimental [SVT-AV1](https://github.com/AOMediaCodec/SVT-AV1/t
 
 **Animation is available in the development build.** One command can read a compatible MKV or MP4, encode 10-bit AV1 and write an MKV with the original audio, subtitles and chapters. The application uses four FFmpeg DLLs alongside the executable. It runs without Python, batch launchers, an installed FFmpeg command or a dedicated GPU.
 
-**[Manual controls for tunes 1–5](Manual-controls.md)** let you keep the selected tune and opt into DigiWorld features individually. Tune 1 remains the default. The guide includes a command example and the requirements for each control.
+**Tunes 1–5 are now supported.** Use the [manual DigiWorld controls](Manual-controls.md) to enable individual features with your preferred tune. Tune 1 remains the default. Random access on tune 3 (IQ) is experimental.
 
 **Full-episode support is still planned for release.** One complete episode passed 29 technical checks. The maintainer completed the first visual review. A matched stock comparison and a second episode are still pending.
 
