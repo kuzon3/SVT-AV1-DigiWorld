@@ -17,10 +17,10 @@ DigiWorld is an experimental [SVT-AV1](https://github.com/AOMediaCodec/SVT-AV1/t
 See the [Windows build guide](BUILD-DigiWorld.md) for the source dependencies and build steps. Run the example from the output directory with the four DLLs beside the executable.
 
 ```bat
-SVT-AV1-DigiWorld.exe -i "input.mkv" -b "animation.mkv" --tune 6 --preset 6 --crf 28.5 --rc 0 --passes 1 --keyint 161 --static-background 3 --lp 1 --progress 2
+SVT-AV1-DigiWorld.exe -i "input.mkv" -b "animation.mkv" --tune 6 --preset 6 --crf 28.5 --rc 0 --passes 1 --keyint 161 --static-background 3 --progress 2
 ```
 
-Use a new output filename. This is the first episode configuration. Static mode 3 is optional. Omit it for the default with static protection disabled. The encoder displays average encoding FPS with `--progress 2`. The direct reader scans the source once for timestamps and optional maps, then decodes it again during **one AV1 encoding pass**. Leave the input available until the output closes.
+Use a new output filename. Leave out `--lp` to let the encoder choose CPU parallelism automatically. Lower levels such as `--lp 1` can reduce memory use and throughput. Omit `--static-background 3` to disable static protection. The encoder displays average encoding FPS with `--progress 2`. The direct reader scans the source once for timestamps and optional maps, then decodes it again during **one AV1 encoding pass**. Leave the input available until the output closes.
 
 - **Input** · Tested on local progressive SDR H.264 4:2:0 in MKV and MP4. The full Animation workflow targets limited-range 1920×1080 and 10-bit 4:2:0 encoder input. The reader assumes limited range if the range tag is absent. The native static and shade scanner requires 1080p. Raw and pipe workflows can still require external maps.
 - **Output** · MKV keeps source presentation timestamps at millisecond resolution. Compatible tracks, languages, default and forced flags, chapters and supported attachments can be copied. Incompatible tracks can stop the job. IVF remains available for video only.
@@ -39,6 +39,19 @@ In a high-motion test at CRF 28.5 with Uniform protection, P4 improved VMAF and 
 
 Live, Sustained, Half Chroma and static modes 3 and 4 now work beyond preset 6 when their input requirements are met. Full Luma and reference-based CDEF search follow the filter level chosen by the encoder. Short checks across presets establish functional coverage. Quality, memory use and speed still vary by preset and scene.
 
+### Preset 6 speed results
+
+**Baseline speed development is complete and closed.** Animation keeps Full search and all eligible protections. No extra speed switch is needed.
+
+We compared two runs per encoder on the same PC using automatic CPU parallelism and the same 129 frames of mild action. Both encoders used 1080p 10-bit Y4M input, preset 6, single-pass CRF 28.5, a 161-frame keyframe interval and IVF output.
+
+| Encoder | Encoding FPS ↑ | End-to-end FPS ↑ |
+| --- | ---: | ---: |
+| Stock SVT-AV1 · tune 1 | 54.55 | 49.72 |
+| DigiWorld · tune 6, Full search, static mode 3 | 54.92 | 47.02 |
+
+Encoding throughput was comparable on this clip. End-to-end FPS includes setup and input processing, including DigiWorld’s map scan. These short runs do not predict full-episode speeds. The finalized build reproduced the Full search IVF files byte for byte on four test excerpts.
+
 ## Tune roadmap
 
 - **Tunes 1–5** support manual overrides for tiling, luminance, static backgrounds, shading, Half Chroma and boundary protection. **Tune 3 (IQ) with random access is experimental** and requires an enabled DigiWorld control. The automatic Animation profile and provisional P4 adjustment remain exclusive to tune 6.
@@ -50,7 +63,7 @@ Tune, preset and CRF are independent. The default tune is still 1. Animation acc
 
 ## First episode test
 
-**One Windows x64 PC · 32 GiB installed · CPU only** · The earlier preset 6 build, before the input queue and preset updates, processed a 26-minute 1080p H.264 source at 24000/1001 fps. We used the command above with reduced parallelism for a repeatable memory test.
+**One Windows x64 PC · 32 GiB installed · CPU only** · The earlier preset 6 build, before the input queue and preset updates, processed a 26-minute 1080p H.264 source at 24000/1001 fps. For this memory test, we added `--lp 1` to the example command to limit CPU parallelism.
 
 | Measurement | Result |
 | --- | --- |
@@ -73,7 +86,7 @@ An external research watchdog collected 10,030 memory samples. No safety thresho
 
 ## Standalone roadmap
 
-- **Planned development · Recover preset 6 (Medium) encoding FPS.** Our goal is to match stock SVT-AV1 speed while preserving the approved Animation quality improvements. We’ll compare both encoders at the same settings and report encoding FPS separately from total time, including the source scan.
+- **Complete and closed** · [Preset 6 (Medium) baseline speed development](#preset-6-speed-results). Animation retains Full search with automatic CPU parallelism by default.
 - The Live reader now normally buffers 12 frames and can temporarily borrow space to finish a pending group. Continue reducing duplicate map storage and measure peak memory on longer encodes. Test ordinary 8 GiB and 16 GiB PCs and a clean Windows installation.
 - Investigate overlapping CPU decoding and analysis with encoding. GPU work is paused. Any future acceleration must reproduce CPU bytes and scores exactly.
 - Validate another full episode, playback on real devices, visual quality and matched stock size. Expand codec and container coverage separately. MP4 output, HEVC input and HDR handling remain outside the tested workflow.
