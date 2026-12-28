@@ -24,6 +24,8 @@ void svt_aom_apply_segmentation_based_quantization(PictureControlSet* pcs, Super
 
 void svt_aom_setup_segmentation(PictureControlSet* pcs, SequenceControlSet* scs);
 
+void svt_aom_setup_roi_loop_filter(PictureControlSet* pcs);
+
 void find_segment_qps(SegmentationParams* segmentation_params, PictureControlSet* pcs);
 
 void temporally_update_qps(int32_t* segment_qp_ptr, int32_t* prev_segment_qp_ptr, bool temporal_update);

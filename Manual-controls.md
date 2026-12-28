@@ -1,6 +1,12 @@
 # DigiWorld manual controls for tunes 1–5
 
-Development build v4.3.1-16-animation-dev. The default tune remains 1. Choose a tune for its original optimization and enable only the controls you want. Automatic Animation defaults and the experimental P4 adjustment stay on tune 6.
+Development build v4.3.1-20-animation-dev. The default tune remains 1. Choose a tune for its original optimization and enable only the controls you want. Automatic Animation defaults and the experimental P4 adjustment stay on tune 6.
+
+## Animation movement detail
+
+Animation automatically enables AC on the single-tile 1920×1080 10-bit path with native maps, `--tune 6 --preset 6 --static-background 3 --rc 0 --passes 1` and a CRF value. The [Animation example](README.md#getting-started) uses this profile. Look for **Animation AC enabled** in the log. There is no separate AC switch.
+
+AC looks for moving drawings against a steady background. Follow also checks smaller movements. After mode selection, the encoder tries changes to luma transform coefficients to preserve line detail. Shared-edge checks can reject an adjustment that would damage a neighboring block.
 
 ## Example using tune 2
 

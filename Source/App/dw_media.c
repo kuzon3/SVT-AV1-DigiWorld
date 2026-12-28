@@ -254,7 +254,7 @@ static int scan_media(EbConfig *cfg) {
                av_frame_get_side_data(f,AV_FRAME_DATA_CONTENT_LIGHT_LEVEL))
                 return error("Unsupported dimensions or HDR metadata",0);
             if(maps) {
-                if(m.width!=1920 || m.height!=1080 || !dw_scan_begin())
+                if(m.width!=1920 || m.height!=1080 || !dw_scan_begin(cfg))
                     return error("Native static and shade modes require 1080p and AVX2",0);
                 pic=av_malloc((size_t)m.width*m.height*3+AV_INPUT_BUFFER_PADDING_SIZE);
                 if(!pic) return 0;

@@ -4979,6 +4979,14 @@ static void copy_api_from_app(SequenceControlSet* scs, EbSvtAv1EncConfiguration*
 // Keep the public encoder configuration and other threads independent.
 static __declspec(thread) const uint8_t *dw_shade, *dw_static;
 static __declspec(thread) int dw_frames;
+static __declspec(thread) const uint32_t *dw_ac_index;
+static __declspec(thread) const uint8_t *dw_ac_masks;
+static __declspec(thread) size_t dw_ac_bytes;
+void dw_supply_ac(const uint32_t *index, const uint8_t *masks, size_t bytes) {
+    dw_ac_index = index;
+    dw_ac_masks = masks;
+    dw_ac_bytes = bytes;
+}
 void dw_supply_maps(const uint8_t *shade, const uint8_t *fixed, int frames) {
     dw_shade = shade;
     dw_static = fixed;
@@ -5238,6 +5246,22 @@ EB_API EbErrorType svt_av1_enc_set_parameter(EbComponentType*          svt_enc_c
     }
     const EbErrorType shade_status = prepare_shade_map(scs->enc_ctx, &profile);
     if (shade_status != EB_ErrorNone) return shade_status;
+#ifdef DW_MEDIA
+    EncodeContext *ac_ctx = scs->enc_ctx;
+    EB_FREE(ac_ctx->ac_index);
+    EB_FREE(ac_ctx->ac_masks);
+    if (dw_ac_index && dw_ac_masks && dw_ac_bytes && profile.static_background == 3 &&
+        profile.tune == 6 && profile.enc_mode == 6 && profile.encoder_bit_depth == EB_TEN_BIT &&
+        profile.rate_control_mode == 0 && profile.pass == 0 && dw_frames > 0 &&
+        ac_ctx->static_frames == (uint32_t)dw_frames) {
+        size_t bytes = (size_t)dw_frames * sizeof(uint32_t);
+        EB_NO_THROW_MALLOC(ac_ctx->ac_index, bytes);
+        EB_NO_THROW_MALLOC(ac_ctx->ac_masks, dw_ac_bytes);
+        if (!ac_ctx->ac_index || !ac_ctx->ac_masks) return EB_ErrorInsufficientResources;
+        memcpy(ac_ctx->ac_index, dw_ac_index, bytes);
+        memcpy(ac_ctx->ac_masks, dw_ac_masks, dw_ac_bytes);
+    }
+#endif
     if (profile.live_roi) profile.enable_roi_map = true;
     config_struct = &profile;
     copy_api_from_app(scs, config_struct);

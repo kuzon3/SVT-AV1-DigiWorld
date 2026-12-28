@@ -69,6 +69,11 @@ typedef struct RateControlIntervalParamContext {
 typedef struct EncodeContext {
     EbDctor dctor;
     uint8_t *static_map;
+#ifdef DW_MEDIA
+    uint32_t *ac_index;
+    uint8_t  *ac_masks;
+#endif
+
     uint32_t static_frames;
     uint8_t *shade_data;
     SvtAv1RoiMapEvt *shade_events;

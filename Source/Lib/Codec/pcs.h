@@ -14,6 +14,10 @@
 
 #include "EbSvtAv1Enc.h"
 #include "definitions.h"
+#ifdef DW_MEDIA
+#include "dw_ac.h"
+#endif
+
 #include "sys_resource_manager.h"
 #include "pic_buffer_desc.h"
 #include "coding_unit.h"
@@ -391,6 +395,10 @@ typedef struct PictureControlSet {
 
     FRAME_CONTEXT*                  ec_ctx_array;
     FRAME_CONTEXT                   md_frame_context;
+#ifdef DW_MEDIA
+    DwAcFrame ac;
+#endif
+
     CdfControls                     cdf_ctrl;
     WarpedMotionParams              ref_global_motion[TOTAL_REFS_PER_FRAME];
     struct MdRateEstimationContext* md_rate_est_ctx;

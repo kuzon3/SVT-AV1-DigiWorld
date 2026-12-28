@@ -1,6 +1,6 @@
 # SVT-AV1-DigiWorld
 
-**Development build v4.3.1-16-animation-dev** · Windows x64 · AVX2 · CPU encoding
+**Development build v4.3.1-20-animation-dev** · Windows x64 · AVX2 · CPU encoding
 
 DigiWorld is an experimental [SVT-AV1](https://github.com/AOMediaCodec/SVT-AV1/tree/997cac9ccb55ca91e763019df61d89e5981a490e) fork for anime and other things. Animation protects dark outlines, faint shading and still backgrounds. When bright red effects expose block edges, it checks whether a local correction will make the neighboring edges worse.
 
@@ -8,9 +8,9 @@ DigiWorld is an experimental [SVT-AV1](https://github.com/AOMediaCodec/SVT-AV1/t
 
 **Tunes 1–5 are now supported.** Use the [manual DigiWorld controls](Manual-controls.md) to enable individual features with your preferred tune. Tune 1 remains the default. Random access on tune 3 (IQ) is experimental.
 
-**Full-episode support is still planned for release.** One complete episode passed 29 technical checks. The maintainer completed the first visual review. A matched stock comparison and a second episode are still pending.
+**Full-episode support is complete for the tested 1080p MKV workflow.** Three episodes passed all 97 checks. This update includes automatic Animation AC for moving characters and a repeatability fix for regional filtering.
 
-[Getting started](#getting-started) · [Speed presets](#animation-speed-presets) · [Tunes](#tune-roadmap) · [Episode test](#first-episode-test) · [Roadmap](#standalone-roadmap) · [Feature history](#all-16-changes) · [Controls](#controls) · [Benchmarks](#anime-benchmarks) · [Boundary test](#boundary-protection-experiment) · [Credits](#credits)
+[Getting started](#getting-started) · [Speed presets](#animation-speed-presets) · [Tunes](#tune-roadmap) · [AC](#animation-movement-detail) · [Repeatability](#repeatability) · [Episode results](#full-episode-results) · [Roadmap](#standalone-roadmap) · [Revision history](#revision-history) · [Controls](#controls) · [Benchmarks](#anime-benchmarks) · [Boundary test](#boundary-protection-experiment) · [Credits](#credits)
 
 ## Getting started
 
@@ -20,7 +20,7 @@ See the [Windows build guide](BUILD-DigiWorld.md) for the source dependencies an
 SVT-AV1-DigiWorld.exe -i "input.mkv" -b "animation.mkv" --tune 6 --preset 6 --crf 28.5 --rc 0 --passes 1 --keyint 161 --static-background 3 --progress 2
 ```
 
-Use a new output filename. Leave out `--lp` to let the encoder choose CPU parallelism automatically. Lower levels such as `--lp 1` can reduce memory use and throughput. Omit `--static-background 3` to disable static protection. The encoder displays average encoding FPS with `--progress 2`. The direct reader scans the source once for timestamps and optional maps, then decodes it again during **one AV1 encoding pass**. Leave the input available until the output closes.
+Use a new output filename. Leave out `--lp` to let the encoder choose CPU parallelism automatically. Lower levels such as `--lp 1` can reduce memory use and throughput. Omitting `--static-background 3` disables both static protection and automatic AC for this command. The encoder displays average encoding FPS with `--progress 2`. The direct reader scans the source once for timestamps and optional maps, then decodes it again during **one AV1 encoding pass**. Leave the input available until the output closes.
 
 - **Input** · Tested on local progressive SDR H.264 4:2:0 in MKV and MP4. The full Animation workflow targets limited-range 1920×1080 and 10-bit 4:2:0 encoder input. The reader assumes limited range if the range tag is absent. The native static and shade scanner requires 1080p. Raw and pipe workflows can still require external maps.
 - **Output** · MKV keeps source presentation timestamps at millisecond resolution. Compatible tracks, languages, default and forced flags, chapters and supported attachments can be copied. Incompatible tracks can stop the job. IVF remains available for video only.
@@ -61,39 +61,55 @@ Encoding throughput was comparable on this clip. End-to-end FPS includes setup a
 
 Tune, preset and CRF are independent. The default tune is still 1. Animation accepts single-pass lossy CRF or CQP. Explicit settings take priority over inherited options. Automatic Live detection, red-effect offsets, Sustained and conditional Half Chroma depend on compatible input and settings. For the tested path use the example above with random access, closed keyframes every 161 frames, AQ 2, no skipping, no resizing and no super-resolution. Watch the log for fallback messages.
 
-## First episode test
+## Animation movement detail
 
-**One Windows x64 PC · 32 GiB installed · CPU only** · The earlier preset 6 build, before the input queue and preset updates, processed a 26-minute 1080p H.264 source at 24000/1001 fps. For this memory test, we added `--lp 1` to the example command to limit CPU parallelism.
+Animation automatically enables AC on the single-tile 1920×1080 10-bit path with native maps, `--tune 6 --preset 6 --static-background 3 --rc 0 --passes 1` and a CRF value. The example above uses this profile. Look for **Animation AC enabled** in the log. There is no separate AC switch.
 
-| Measurement | Result |
-| --- | --- |
-| Frames and keyframes | 37,512 displayed frames · 233 keyframes |
-| Source scan | 2 min 24 s |
-| Total job | 41 min 55 s |
-| Throughput | 15.82 FPS during encoding · 14.91 FPS including scan |
-| Peak memory | 2.14 GiB working set · 2.16 GiB private commit |
-| Original H.264 MKV | 4.68 GiB including other tracks |
-| **Video only · AV1 IVF** | **282.07 MiB** (295,774,361 bytes) |
-| **Complete output MKV** | **1,000.38 MiB** including both audio and subtitle tracks, chapters and container overhead |
+AC looks for moving drawings against a steady background. Follow also checks smaller movements. After mode selection, the encoder tries changes to luma transform coefficients to preserve line detail. Shared-edge checks can reject an adjustment that would damage a neighboring block.
 
-We copied the AV1 video from the completed MKV into an IVF file without re-encoding. Its 37,512 frames contain 295,324,185 bytes of AV1 data, matching the encoder log, plus 450,176 bytes of IVF headers.
+We compared AC on and off on four live-action clips covering 4,767 frames per setting. We tested Animation and a private tune 1 override at 1080p. All eight pairs produced byte-identical IVF files. The detector selected areas on 3,696 frames per tune and accepted zero corrections. On the anime control, both tunes accepted corrections on frames 34 and 36. AC stays exclusive to Animation in this build.
 
-Inside the MKV, FFprobe measured 281.57 MiB of AV1 video packets, 684.13 MiB of TrueHD audio across two tracks and 10.00 MiB of PGS subtitles across two tracks. The remaining 24.68 MiB covers Matroska framing and metadata. IVF uses different framing and includes AV1 temporal delimiters.
+## Repeatability
 
-FFprobe confirmed matching presentation times across both full decodes, five chapters and 161-frame keyframe spacing. The muxer filled missing timestamps in grouped 48 kHz TrueHD packets from the last explicit timestamp and the audio sample count. Compressed packet hashes matched for both audio and both PGS subtitle tracks. FFmpeg also produced matching decoded PCM hashes. The MKV duration field was 1 ms longer. mpv opened the result and completed three seeks using null audio and video outputs.
+Revision 20 clears unused segmentation data when reusing a picture header. It also waits for the current picture’s deblocking settings before calculating loop-filter adjustments for regions of interest. Earlier encodes could inherit state from an unrelated picture.
 
-An external research watchdog collected 10,030 memory samples. No safety threshold triggered. The working set and private commit overlap. They should not be added together. The watchdog is separate from the encoder. This test measures source-to-output size and one machine’s performance. It does not establish savings against stock AV1 or compatibility with smaller PCs.
+In the paired tests of the fix, all ten clips produced identical IVF files across two runs. FFmpeg found **0 differences across 5,348 decoded frames** when comparing 10-bit Y, U and V samples. The two action clips had 949 and 260 differing frames in the corresponding unpatched repeats. The tests used the Animation settings above on one Windows PC. Results on other hardware and profiles remain unverified.
+
+The fix can change the output relative to older builds. Across the ten clips, mean VMAF rose 0.00019 (higher is better) and mean CAMBI rose 0.00049 (lower is better) against the earlier revision 19 runs. On mild action, green edge flags rose to 709 from a range of 688–692. Combined encoding speed on the two action clips was 74.91 FPS with the fix and 75.09 FPS before it.
+
+## Full episode results
+
+**Three complete episodes passed all 97 checks across 106,660 frames.** We used progressive 1080p H.264 MKVs at 24000/1001 fps on one 32 GiB Windows x64 PC. Each run used Animation, preset 6, single-pass CRF 28.5, keyframe interval 161 and Refined Large static protection. The output was 10-bit AV1 in MKV.
+
+| Episode | Build and parallelism | Frames | Checks | Source MKV | Video-only IVF | Complete output MKV | Visual grade |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | Rev 16 · LP 1 · before AC | 37,512 | 29/29 | 4,790.21 MiB | **282.07 MiB** | 1,000.38 MiB | B+ |
+| 2 | Rev 19 · auto LP 6 · AC | 34,574 | 34/34 | 4,366.48 MiB | **285.80 MiB** | 892.78 MiB | B++ |
+| 3 | Rev 19 · auto LP 6 · AC | 34,574 | 34/34 | 4,403.43 MiB | **231.10 MiB** | 874.08 MiB | B++ |
+
+FFmpeg copied each finished AV1 track into an IVF stream without re-encoding. The measured sizes including IVF headers were **295,774,361**, **299,684,602** and **242,323,399 bytes**, respectively. The MKV column includes two TrueHD audio tracks, two PGS subtitle tracks, chapters and container overhead. The formats have different video framing.
+
+| Episode | Scan | Total time | Encoding FPS | FPS including scan | Peak working set | Peak private commit |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 2m 24s | 41m 55s | 15.82 | 14.91 | 2.14 GiB | 2.16 GiB |
+| 2 | 2m 10s | 8m 24s | 92.59 | 68.62 | 4.04 GiB | 4.96 GiB |
+| 3 | 2m 33s | 9m 24s | 84.35 | 61.28 | 3.99 GiB | 4.96 GiB |
+
+FFprobe and FFmpeg verified frame timing, keyframe spacing, compressed audio and subtitle payloads, decoded audio and the original chapter lists (5, 6 and 7 chapters). mpv opened and completed three seeks on each output. An external watchdog measured memory. Working set and private commit overlap.
+
+Grades reflect the maintainer’s visual review. Moving characters held more detail against still backgrounds in Episode 2. Banding, fine lines and scenes that rely heavily on spatial prediction still need work. The episodes used different footage and parallelism, so these runs cannot isolate AC’s effect or measure savings against stock AV1. **All three runs predate the revision 20 repeatability fix.**
 
 ## Standalone roadmap
 
 - **Complete and closed** · [Preset 6 (Medium) baseline speed development](#preset-6-speed-results). Animation retains Full search with automatic CPU parallelism by default.
 - The Live reader now normally buffers 12 frames and can temporarily borrow space to finish a pending group. Continue reducing duplicate map storage and measure peak memory on longer encodes. Test ordinary 8 GiB and 16 GiB PCs and a clean Windows installation.
 - Investigate overlapping CPU decoding and analysis with encoding. GPU work is paused. Any future acceleration must reproduce CPU bytes and scores exactly.
-- Validate another full episode, playback on real devices, visual quality and matched stock size. Expand codec and container coverage separately. MP4 output, HEVC input and HDR handling remain outside the tested workflow.
+- **Complete** · [Three full episodes](#full-episode-results) on the tested Windows workflow.
+- Test more playback devices and compare full-episode size and quality with a matched stock encode. Expand codec and container coverage separately. MP4 output, HEVC input and HDR handling remain outside the tested workflow.
 
-## All 16 changes
+## Revision history
 
-The first three version numbers follow the upstream line. The suffix counts accepted features. The project started from commit [997cac9cc](https://github.com/AOMediaCodec/SVT-AV1/commit/997cac9ccb55ca91e763019df61d89e5981a490e), 58 commits past the v4.3.1 tag. The revision numbers summarize the feature history. Several features first shipped together. The library keeps its upstream version.
+The first three version numbers follow the upstream line. The suffix counts accepted features and milestones. The project started from commit [997cac9cc](https://github.com/AOMediaCodec/SVT-AV1/commit/997cac9ccb55ca91e763019df61d89e5981a490e), 58 commits past the v4.3.1 tag. The revision numbers summarize the feature history. Several features first shipped together. The library keeps its upstream version.
 
 | Revision | Feature | What changes |
 | --- | --- | --- |
@@ -113,6 +129,22 @@ The first three version numbers follow the upstream line. The suffix counts acce
 | 14 | Versioned metadata | Shows the fork identity in the CLI. The native MKV writer records the version in the video encoder tag and container encoded-by field. Raw IVF carries no MKV tags. |
 | 15 | Focus | Tries a small change to a red-difference (V/Cr) transform coefficient. It checks the incoming seam and protects outgoing edges in areas with high intra coding density. |
 | 16 | Relay | Rejects risky Focus corrections and passes a warning to adjacent blocks inside the same tile to limit propagation. |
+| 17 | [Animation AC](#animation-movement-detail) | Preserves moving line detail with Follow and shared-edge protection on the eligible Animation profile. |
+| 18 | [Preset 6 speed recovery](#preset-6-speed-results) | Keeps Full search and uses automatic CPU parallelism by default. |
+| 19 | [Manual controls on tunes 1–5](Manual-controls.md) | Validates the existing switches across all five tunes. Tune 3 random access remains experimental. |
+| 20 | [Repeatable region filtering](#repeatability) | Clears recycled segmentation state and computes region filter adjustments from the current picture. |
+
+### DigiWorld commits
+
+The numbered revisions track accepted features and milestones. These Git commits show when the work reached the fork.
+
+- [4b2ef69](https://github.com/kuzon3/SVT-AV1-DigiWorld/commit/4b2ef69a1c1b02abb0096ead9c36c88bb2d43d7c) · Fork plans and anime benchmarks
+- [304eec2](https://github.com/kuzon3/SVT-AV1-DigiWorld/commit/304eec2e6f4d809f303b9648ea2456c684af8ae2) · Animation and native MKV support, revisions 1–16
+- [55592cd](https://github.com/kuzon3/SVT-AV1-DigiWorld/commit/55592cdd07bb863ab3305b9d65a64c51272e3ad4) · Preset coverage, provisional P4 protection and reduced Live buffering
+- [156f6b5](https://github.com/kuzon3/SVT-AV1-DigiWorld/commit/156f6b55cb7c6cb3d06242a58ee9312ecb126ea9) · Manual controls on tunes 1–5
+- [d67b023](https://github.com/kuzon3/SVT-AV1-DigiWorld/commit/d67b023bcc457926f3e3528d4a54c955271a016d) · Tune support documentation
+- [c91f179](https://github.com/kuzon3/SVT-AV1-DigiWorld/commit/c91f179990973fae04b7f5bc5897539ce4ac3607) · Preset 6 speed results and automatic parallelism
+- [Revision 20 source update](https://github.com/kuzon3/SVT-AV1-DigiWorld/commits/main/Source/App/digiworld_version.h) · Animation AC, repeatability and all three episode results
 
 ## Controls
 
@@ -140,7 +172,7 @@ Static modes use selective luminance at strength 25, budget 3 and Guarded tempor
 
 **Stock SVT-AV1 → frozen DigiWorld v4.3.1-16** · Five complete 1080p anime clips · 4,293 frames per encoder
 
-These scores come from the frozen tune 1 recipe. Eight controlled LP 1 comparisons matched the equivalent Animation encodes byte for byte. The episode above used different settings, including static mode 3.
+These scores come from the frozen tune 1 recipe. Eight controlled LP 1 comparisons matched the equivalent Animation encodes byte for byte. The episodes above used different settings, including static mode 3.
 
 Across all frames, mean VMAF went from **96.4097 to 96.4309** and mean CAMBI went from **0.97072 to 0.96660**. The combined IVF size rose **1.98%**. Every clip stayed within the project’s 3% allowance. Intense action had the largest increase at +2.80%.
 

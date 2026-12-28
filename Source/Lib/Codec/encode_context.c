@@ -66,6 +66,11 @@ static void encode_context_dctor(EbPtr p) {
     obj->picture_decision_reorder_queue_size = 0;
     EB_FREE(obj->pre_assignment_buffer);
     EB_FREE(obj->static_map);
+#ifdef DW_MEDIA
+    EB_FREE(obj->ac_index);
+    EB_FREE(obj->ac_masks);
+#endif
+
     EB_FREE(obj->shade_events);
     EB_FREE(obj->shade_data);
     EB_DELETE_PTR_ARRAY(obj->pic_mgr_input_pic_list, obj->pic_mgr_input_pic_list_size);
@@ -95,6 +100,11 @@ EbErrorType svt_aom_encode_context_ctor(EncodeContext* enc_ctx, EbPtr object_ini
 
     enc_ctx->dctor = encode_context_dctor;
     enc_ctx->static_map = NULL;
+#ifdef DW_MEDIA
+    enc_ctx->ac_index = NULL;
+    enc_ctx->ac_masks = NULL;
+#endif
+
     enc_ctx->shade_events = NULL;
     enc_ctx->shade_data = NULL;
     enc_ctx->shade_frames = 0;

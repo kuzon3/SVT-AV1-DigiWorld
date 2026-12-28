@@ -304,6 +304,12 @@ static void av1_encode_generate_cfl_prediction(EbPictureBufferDesc* pred_samples
 *   Inverse quantized coeff - quantization indices (position sensitive)
 *
 **********************************************************/
+
+#ifdef DW_MEDIA
+#include "dw_ac_search.h"
+static __declspec(thread) int ac_alternate;
+static __declspec(thread) __declspec(align(64)) uint16_t ac_pred[1024];
+#endif
 static void av1_encode_loop(PictureControlSet* pcs, EncDecContext* ed_ctx, uint32_t org_x, uint32_t org_y,
                             EbPictureBufferDesc* pred_samples, // no basis/offset
                             EbPictureBufferDesc* coeff_samples_sb, // sb based
@@ -417,6 +423,67 @@ static void av1_encode_loop(PictureControlSet* pcs, EncDecContext* ed_ctx, uint3
                                        PLANE_TYPE_Y,
                                        DEFAULT_SHAPE);
 
+
+#ifdef DW_MEDIA
+            // Change only the local cost of retaining Y transform coefficients.
+            // Keep the signalled quantizer, prediction, static mask and UV costs intact.
+            uint32_t pose_lambda=md_ctx->full_lambda_md[(bit_depth == EB_TEN_BIT) ? EB_10_BIT_MD : EB_8_BIT_MD];
+            if (pcs->ac.mask && pcs->ac.count<DW_AC_LIMIT && pcs->ppcs->temporal_layer_index>=3 && is_16bit && bit_depth==EB_TEN_BIT && !seg_qp && tx_width<=16 && tx_height<=16) {
+                const int rate=ac_selected(&pcs->ac,org_x,org_y,tx_width,tx_height,0)?15:0;
+                if(rate) {
+                    const uint16_t *src=(const uint16_t *)input_samples->y_buffer+input_luma_offset;
+                    int edges=0;
+                    for(int y=0;y<tx_height;++y)for(int x=0;x<tx_width;++x){
+                        int p=y*input_samples->y_stride+x;
+                        edges+=(x && abs((int)src[p]-src[p-1])>=32) || (y && abs((int)src[p]-src[p-input_samples->y_stride])>=32);
+                    }
+                    if(edges*16>=tx_width*tx_height)pose_lambda=(uint32_t)(((uint64_t)pose_lambda*rate+50)/100);
+                }
+            }
+
+            const uint32_t standard=md_ctx->full_lambda_md[bit_depth==EB_TEN_BIT ? EB_10_BIT_MD : EB_8_BIT_MD];
+            const int guarded=pose_lambda!=standard;
+            uint16_t shadowend=0;
+            DECLARE_ALIGNED(64,int32_t,sq[1024]);
+            DECLARE_ALIGNED(64,int32_t,sdq[1024]);
+            // The actual luma prediction is already restored at this point.
+            if(pcs->ac.mask && !is_inter && ac_alternate && tx_width<=32 && tx_height<=32){
+                const uint16_t *pr=(const uint16_t*)pred_samples->y_buffer+pred_luma_offset;
+                const uint16_t *ac_src=(const uint16_t*)input_samples->y_buffer+input_luma_offset;
+                int different=0;
+                DECLARE_ALIGNED(64,int16_t,res[1024]);
+                for(int y=0;y<tx_height;++y)for(int x=0;x<tx_width;++x){
+                    int i=y*tx_width+x;
+                    different+=pr[y*pred_samples->y_stride+x]!=ac_pred[i];
+                    res[i]=ac_src[y*input_samples->y_stride+x]-ac_pred[i];
+                }
+                if(different) {
+                    ModeDecisionContext *mc=_aligned_malloc(sizeof(*mc),64);
+                    if(mc){
+                        memcpy(mc,md_ctx,sizeof(*mc));
+                        mc->rdoq_rate_qcoeff=NULL;mc->rdoq_rate_prev_qcoeff=NULL;
+                        DECLARE_ALIGNED(64,int32_t,ci[1024]);
+                        DECLARE_ALIGNED(64,int32_t,qo[1024]);
+                        DECLARE_ALIGNED(64,int32_t,dd[1024]);
+                        DECLARE_ALIGNED(64,uint16_t,ac_rec[1024]);
+                        uint64_t energy=0;uint16_t ee=0;
+                        const TxType ty=blk_ptr->tx_type[ed_ctx->txb_itr];
+                        svt_aom_estimate_transform(pcs,mc,res,tx_width,ci,NOT_USED_VALUE,tx_size,&energy,bit_depth,ty,PLANE_TYPE_Y,DEFAULT_SHAPE);
+                        svt_aom_quantize_inv_quantize(pcs,mc,ci,qo,dd,qindex,seg_qp,tx_size,&ee,COMPONENT_LUMA,bit_depth,ty,
+                            md_ctx->luma_txb_skip_context,md_ctx->luma_dc_sign_context,blk_ptr->block_mi.mode,standard,true);
+                        if (pose_preview(ac_pred,tx_width,dd,ee,tx_size,ty,ac_rec) &&
+                            ac_remember(&pcs->ac,org_x,org_y,tx_width,tx_height,ee,qo,ac_rec,false) && ee) {
+                            shadowend=ee;
+                            memcpy(sq,qo,tx_width*tx_height*sizeof(*sq));
+                            memcpy(sdq,dd,tx_width*tx_height*sizeof(*sdq));
+                        }
+                        _aligned_free(mc);
+                    }
+                }
+            }
+            PoseCache before;
+            if(guarded)before=pose_save(md_ctx);
+#endif
             blk_ptr->quant_dc.y[ed_ctx->txb_itr] = svt_aom_quantize_inv_quantize(
                 pcs,
                 md_ctx,
@@ -435,6 +502,86 @@ static void av1_encode_loop(PictureControlSet* pcs, EncDecContext* ed_ctx, uint3
                 blk_ptr->block_mi.mode,
                 md_ctx->full_lambda_md[(bit_depth == EB_TEN_BIT) ? EB_10_BIT_MD : EB_8_BIT_MD],
                 true);
+#ifdef DW_MEDIA
+            // Use alternate levels only with unchanged EOB and
+            // unchanged clipped neighbor context including DC sign. No Q change.
+            if(shadowend && !ac_shared_edge(&pcs->ac,org_x,org_y,tx_width,tx_height) && shadowend==eob[0] && !is_inter && tx_width<=32 && tx_height<=32){
+                int32_t *level=(int32_t*)coeff_samples_sb->y_buffer+ed_ctx->coded_area_sb;
+                int32_t *iq=(int32_t*)inverse_quant_buffer->y_buffer+ed_ctx->coded_area_sb;
+                const int16_t *sc=get_scan_order(tx_size,blk_ptr->tx_type[ed_ctx->txb_itr])->scan;
+                int a=0,b=0,count=0;
+                for(int n=0;n<shadowend;++n){
+                    int p=sc[n],v=n?sq[p]:level[p];
+                    a+=abs(level[p]);b+=abs(v);count+=level[p]!=v;
+                }
+                if(count && MIN(a,COEFF_CONTEXT_MASK)==MIN(b,COEFF_CONTEXT_MASK)){
+                    for(int n=1;n<shadowend;n++){int p=sc[n];level[p]=sq[p];iq[p]=sdq[p];}
+                    md_ctx->rdoq_rate_qcoeff=NULL;
+                }
+            }
+            if(guarded){
+                const int w=tx_width,h=tx_height,bytes=w*h*sizeof(int32_t);
+                int32_t *q=((int32_t*)coeff_samples_sb->y_buffer)+ed_ctx->coded_area_sb;
+                int32_t *dq=((int32_t*)inverse_quant_buffer->y_buffer)+ed_ctx->coded_area_sb;
+                DECLARE_ALIGNED(64,int32_t,saved_q[256]);
+                DECLARE_ALIGNED(64,int32_t,saved_dq[256]);
+                DECLARE_ALIGNED(64,uint16_t,rec[2][256]);
+                const uint16_t saved_end=eob[0];
+                const uint8_t saved_dc=blk_ptr->quant_dc.y[ed_ctx->txb_itr];
+                const PoseCache saved=pose_save(md_ctx);
+                memcpy(saved_q,q,bytes);memcpy(saved_dq,dq,bytes);
+                pose_restore(md_ctx,before);
+                eob[0]=0;
+            blk_ptr->quant_dc.y[ed_ctx->txb_itr] = svt_aom_quantize_inv_quantize(
+                pcs,
+                md_ctx,
+                ((int32_t*)transform16bit->y_buffer) + ed_ctx->coded_area_sb,
+                ((int32_t*)coeff_samples_sb->y_buffer) + ed_ctx->coded_area_sb,
+                ((int32_t*)inverse_quant_buffer->y_buffer) + ed_ctx->coded_area_sb,
+                qindex,
+                seg_qp,
+                tx_size,
+                &eob[0],
+                COMPONENT_LUMA,
+                bit_depth,
+                blk_ptr->tx_type[ed_ctx->txb_itr],
+                md_ctx->luma_txb_skip_context,
+                md_ctx->luma_dc_sign_context,
+                blk_ptr->block_mi.mode,
+                pose_lambda,
+                true);
+                const uint16_t *src=(const uint16_t*)input_samples->y_buffer+input_luma_offset;
+                const uint16_t *pred=(const uint16_t*)pred_samples->y_buffer+pred_luma_offset;
+                const TxType ty=blk_ptr->tx_type[ed_ctx->txb_itr];
+                int reject=1;
+                if(!saved_end || !eob[0] || q[0]!=saved_q[0] || ty!=DCT_DCT ||
+                   saved_end!=eob[0] || saved_dc!=blk_ptr->quant_dc.y[ed_ctx->txb_itr]){
+                    reject=6;
+                } else if(memcmp(q,saved_q,bytes)){
+                    if(pose_preview(pred,pred_samples->y_stride,saved_dq,saved_end,tx_size,ty,rec[0]) &&
+                       pose_preview(pred,pred_samples->y_stride,dq,(uint16_t)eob[0],tx_size,ty,rec[1]))
+                        reject=pose_check(src,input_samples->y_stride,rec[0],rec[1],w,h);
+                    else reject=7;
+                }
+                int partial=0;
+                if(reject && reject!=7 && reject!=1){
+                    partial=ac_single(pcs,org_x,org_y,src,input_samples->y_stride,pred,pred_samples->y_stride,
+                                      tx_size,ty,saved_q,saved_dq,saved_end,q,dq,eob[0]);
+                }
+                if(reject && !partial && reject!=7){
+                    partial=ac_pair(pcs,qindex,org_x,org_y,src,input_samples->y_stride,pred,pred_samples->y_stride,
+                                    tx_size,ty,saved_q,saved_dq,saved_end,q,dq,eob[0],
+                                    ((int32_t*)transform16bit->y_buffer)+ed_ctx->coded_area_sb);
+                }
+                if(reject){
+                    memcpy(q,saved_q,bytes);memcpy(dq,saved_dq,bytes);
+                    eob[0]=saved_end;blk_ptr->quant_dc.y[ed_ctx->txb_itr]=saved_dc;
+                    pose_restore(md_ctx,saved);
+                    if(partial)md_ctx->rdoq_rate_qcoeff=NULL;
+                }
+            }
+#endif
+
         }
 
         blk_ptr->y_has_coeff |= (eob[0] > 0) << ed_ctx->txb_itr;
@@ -824,6 +971,40 @@ static void perform_intra_coding_loop(PictureControlSet* pcs, EncDecContext* ed_
             }
         }
 
+
+#ifdef DW_MEDIA
+        ac_alternate=0;
+        if(pcs->ac.mask && is_16bit && tx_width<=32 && tx_height<=32 && !ed_ctx->md_skip_blk &&
+           pcs->ac.count && pcs->ac.count<DW_AC_LIMIT && txb_origin_x && txb_origin_y){
+            uint16_t ac_top[129]={0},ac_left[129]={0};
+            int nt=tx_width*intra_size.top,nl=tx_height*(((txb_origin_y % sb_size_luma)+tx_height*intra_size.left>sb_size_luma)?1:intra_size.left);
+            memcpy(ac_top,top_neigh_array,(nt+1)*2);memcpy(ac_left,left_neigh_array,(nl+1)*2);
+            if(ac_original_edges(&pcs->ac,txb_origin_x,txb_origin_y,nt,nl,ac_top,ac_left)){
+                svt_av1_predict_intra_block(blk_ptr->av1xd,
+                                    ed_ctx->blk_geom->bsize,
+                                    tx_size,
+                                    mode,
+                                    blk_ptr->block_mi.angle_delta[PLANE_TYPE_Y],
+                                    blk_ptr->palette_size[0] > 0,
+                                    blk_ptr->palette_info,
+                                    blk_ptr->block_mi.filter_intra_mode,
+                                    (uint8_t*)ac_top + ((uint64_t)1 << is_16bit),
+                                    (uint8_t*)ac_left + ((uint64_t)1 << is_16bit),
+                                    recon_buffer,
+                                    (tx_org[ed_ctx->blk_geom->bsize][is_inter][tx_depth][ed_ctx->txb_itr].x) >> 2,
+                                    (tx_org[ed_ctx->blk_geom->bsize][is_inter][tx_depth][ed_ctx->txb_itr].y) >> 2,
+                                    PLANE_Y,
+                                    ed_ctx->md_ctx->shape,
+                                    txb_origin_x,
+                                    txb_origin_y,
+                                    &pcs->scs->seq_header,
+                                    ed_ctx->bit_depth);
+                uint16_t *p6=(uint16_t*)recon_buffer->y_buffer+txb_origin_y*recon_buffer->y_stride+txb_origin_x;
+                for(int row=0;row<tx_height;row++)memcpy(ac_pred+row*tx_width,p6+row*recon_buffer->y_stride,2*tx_width);
+                ac_alternate=1;
+            }
+        }
+#endif
         svt_av1_predict_intra_block(blk_ptr->av1xd,
                                     ed_ctx->blk_geom->bsize,
                                     tx_size,

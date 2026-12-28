@@ -551,6 +551,12 @@ static int32_t av1_write_coeffs_txb_1d(PictureParentControlSet* ppcs, FRAME_CONT
     return cul_level;
 }
 
+
+
+#ifdef DW_MEDIA
+#include "dw_ac_entropy.h"
+#endif
+
 static EbErrorType av1_encode_tx_coef_y(PictureControlSet* pcs, EntropyCodingContext* ec_ctx,
                                         FRAME_CONTEXT* frame_context, AomWriter* ec_writer, MbModeInfo* mbmi,
                                         EcBlkStruct* blk_ptr, uint32_t blk_org_x, uint32_t blk_org_y,
@@ -584,6 +590,11 @@ static EbErrorType av1_encode_tx_coef_y(PictureControlSet* pcs, EntropyCodingCon
                             tx_size,
                             &txb_skip_ctx,
                             &dc_sign_ctx);
+
+
+#ifdef DW_MEDIA
+        dw_ac_mirror(pcs,ec_ctx,frame_context,ec_writer,tx_x,tx_y,tx_size,blk_ptr->tx_type[txb_itr],blk_ptr->eob.y[txb_itr],coeff_buffer);
+#endif
 
         int32_t cul_level_y = av1_write_coeffs_txb_1d(pcs->ppcs,
                                                       frame_context,
@@ -806,7 +817,12 @@ static EbErrorType av1_encode_coeff_1d(PictureControlSet* pcs, EntropyCodingCont
                                     &txb_skip_ctx,
                                     &dc_sign_ctx);
 
-                cul_level_y = av1_write_coeffs_txb_1d(pcs->ppcs,
+
+#ifdef DW_MEDIA
+        dw_ac_mirror(pcs,ec_ctx,frame_context,ec_writer,tx_x,tx_y,tx_size,blk_ptr->tx_type[txb_itr],blk_ptr->eob.y[txb_itr],coeff_buffer);
+#endif
+
+        cul_level_y = av1_write_coeffs_txb_1d(pcs->ppcs,
                                                       frame_context,
                                                       mbmi,
                                                       ec_writer,

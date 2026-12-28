@@ -180,7 +180,18 @@ static void roi_map_setup_segmentation(PictureControlSet* pcs, SequenceControlSe
         segmentation_params->feature_enabled[i][SEG_LVL_ALT_LF_V]   = 1;
     }
 
-    // setup loop filter data
+    calculate_segmentation_data(segmentation_params);
+}
+
+// Filter strengths depend on this picture's deblocking controls. Rate control
+// runs before those controls are derived and may still see the previous user of the PCS.
+void svt_aom_setup_roi_loop_filter(PictureControlSet* pcs) {
+    const SvtAv1RoiMapEvt* roi_map             = pcs->ppcs->roi_map_evt;
+    SegmentationParams*    segmentation_params = &pcs->ppcs->frm_hdr.segmentation_params;
+    if (!roi_map || pcs->ppcs->is_overlay || !segmentation_params->segmentation_enabled) {
+        return;
+    }
+
     int32_t filter_level[4];
     uint8_t qindex = pcs->ppcs->frm_hdr.quantization_params.base_q_idx;
     svt_av1_pick_filter_level_by_q(pcs, qindex, filter_level);
@@ -227,10 +238,12 @@ static void roi_map_setup_segmentation(PictureControlSet* pcs, SequenceControlSe
                 segmentation_params->feature_data[7][SEG_LVL_ALT_LF_Y_H]);
     }
 #endif
-    calculate_segmentation_data(segmentation_params);
 }
 
 void svt_aom_setup_segmentation(PictureControlSet* pcs, SequenceControlSet* scs) {
+    // Headers are pooled. Clear inactive features too, since the bitstream writer
+    // visits every segment even when this picture uses fewer than the last.
+    memset(&pcs->ppcs->frm_hdr.segmentation_params, 0, sizeof(SegmentationParams));
     if (pcs->ppcs->roi_map_evt != NULL) {
         roi_map_setup_segmentation(pcs, scs);
         return;

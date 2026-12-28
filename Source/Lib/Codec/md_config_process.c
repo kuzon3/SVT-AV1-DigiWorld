@@ -16,6 +16,7 @@
 #include "utility.h"
 #include "pcs.h"
 #include "md_config_process.h"
+#include "segmentation.h"
 #include "rc_results.h"
 #include "enc_dec_tasks.h"
 #include "enc_dec_process.h"
@@ -298,6 +299,31 @@ static void init_frame_rate_tables(PictureControlSet* pcs) {
     FrameHeader*             frm_hdr         = &ppcs->frm_hdr;
     MdRateEstimationContext* md_rate_est_ctx = pcs->md_rate_est_ctx;
 
+
+#ifdef DW_MEDIA
+    // Own edit history per active picture. Reordered references carry their
+    // original probability model with the normal reference object.
+    DwAcFrame *ac = &pcs->ac;
+    for (int i=0;i<DW_AC_LIMIT;i++) ac->edits[i].ready=0;
+    ac->count = 0;
+    ac->mask = NULL;
+    ac->history = NULL;
+    EncodeContext *enc = pcs->scs->enc_ctx;
+    const bool use_ac = enc->ac_index && ppcs->picture_number < enc->static_frames &&
+        ppcs->av1_cm->tiles_info.tile_rows == 1 && ppcs->av1_cm->tiles_info.tile_cols == 1;
+    if (use_ac) {
+        if (!ppcs->picture_number)
+            SVT_LOG("DigiWorld: Animation AC enabled (Follow and shared-edge protection).\n");
+        uint32_t id = enc->ac_index[ppcs->picture_number];
+        if (id) ac->mask = enc->ac_masks + (size_t)(id-1) * 2 * DW_AC_MASK;
+    }
+    if (ppcs->is_ref && ppcs->ref_pic_wrapper) {
+        EbReferenceObject *self = ppcs->ref_pic_wrapper->object_ptr;
+        self->ac.active[0] = self->ac.active[1] = false;
+        if (use_ac) ac->history = &self->ac;
+    }
+    DwAcHistory *inherited = NULL;
+#endif
     // Get the frame cdf contexts
     if (frm_hdr->primary_ref_frame != PRIMARY_REF_NONE) {
         const uint8_t primary_ref_frame = frm_hdr->primary_ref_frame;
@@ -306,6 +332,10 @@ static void init_frame_rate_tables(PictureControlSet* pcs) {
         const uint8_t      list_idx = get_list_idx(primary_ref_frame + 1);
         const uint8_t      ref_idx  = get_ref_frame_idx(primary_ref_frame + 1);
         EbReferenceObject* ref      = (EbReferenceObject*)pcs->ref_pic_ptr_array[list_idx][ref_idx]->object_ptr;
+
+#ifdef DW_MEDIA
+        if (use_ac) inherited = &ref->ac;
+#endif
         memcpy(&pcs->md_frame_context, &ref->frame_context, sizeof(FRAME_CONTEXT));
     } else {
         svt_av1_default_coef_probs(&pcs->md_frame_context, frm_hdr->quantization_params.base_q_idx);
@@ -323,14 +353,39 @@ static void init_frame_rate_tables(PictureControlSet* pcs) {
                                  &pcs->md_frame_context);
     // Initial Rate Estimation of the Motion vectors
     svt_aom_estimate_mv_rate(pcs, md_rate_est_ctx, &pcs->md_frame_context);
+    FRAME_CONTEXT *cost_ctx = &pcs->md_frame_context;
+#ifdef DW_MEDIA
+    if (inherited && (inherited->active[0] || inherited->active[1])) {
+        FRAME_CONTEXT *copy = _aligned_malloc(sizeof(*copy),64);
+        if (copy) {
+            *copy = *cost_ctx;
+            cost_ctx = copy;
+            for (int g=0;g<2;g++) if (inherited->active[g]) {
+                DwAcModel m = inherited->model[g];
+                for (int i=0;i<LEVEL_CONTEXTS;i++) m.br[i][BR_CDF_SIZE]=0;
+                for (int i=0;i<SIG_COEF_CONTEXTS;i++) m.base[i][4]=0;
+                if (ac->history) {
+                    ac->history->model[g]=m;
+                    ac->history->active[g]=true;
+                }
+                memcpy(copy->coeff_br_cdf[TX_16X16+g][0],m.br,sizeof(m.br));
+                memcpy(copy->coeff_base_cdf[TX_16X16+g][0],m.base,sizeof(m.base));
+            }
+        }
+    }
+#endif
     // Initial Rate Estimation of the quantized coefficients
     if (pcs->rdoq_level || pcs->rate_est_level) {
 #if CONFIG_ENABLE_FAST_DECODE_3
-        svt_aom_estimate_coefficients_rate(md_rate_est_ctx, &pcs->md_frame_context, ppcs->scs->dec_cost_ctrls.pos_rate);
+        svt_aom_estimate_coefficients_rate(md_rate_est_ctx, cost_ctx, ppcs->scs->dec_cost_ctrls.pos_rate);
 #else
-        svt_aom_estimate_coefficients_rate(md_rate_est_ctx, &pcs->md_frame_context);
+        svt_aom_estimate_coefficients_rate(md_rate_est_ctx, cost_ctx);
 #endif
     }
+#ifdef DW_MEDIA
+    if (cost_ctx != &pcs->md_frame_context) _aligned_free(cost_ctx);
+#endif
+
 }
 
 // Perform initializations needed for MD
@@ -970,6 +1025,8 @@ EbErrorType svt_aom_mode_decision_configuration_kernel_iter(void* context) {
     } else {
         svt_aom_sig_deriv_mode_decision_config_default(scs, pcs);
     }
+
+    svt_aom_setup_roi_loop_filter(pcs);
 
     if (pcs->slice_type != I_SLICE && scs->mfmv_enabled) {
         av1_setup_motion_field(pcs->ppcs->av1_cm, pcs);

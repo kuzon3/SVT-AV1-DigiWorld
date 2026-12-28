@@ -13,6 +13,10 @@
 #define EbReferenceObject_h
 
 #include "definitions.h"
+#ifdef DW_MEDIA
+#include "dw_ac.h"
+#endif
+
 #include "object.h"
 #include "cabac_context_model.h"
 #include "coding_unit.h"
@@ -37,6 +41,10 @@ typedef struct EbReferenceObject {
     uint16_t             pic_avg_variance;
     AomFilmGrain         film_grain_params; //Film grain parameters for a reference frame
     FRAME_CONTEXT        frame_context;
+#ifdef DW_MEDIA
+    DwAcHistory ac;
+#endif
+
     bool                 neighbor_init_pending;
     WarpedMotionParams   global_motion[TOTAL_REFS_PER_FRAME];
     MV_REF*              mvs;

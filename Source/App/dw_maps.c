@@ -11,8 +11,89 @@ typedef struct {
     int16_t prev[T*48], anchor[T*48];
     uint8_t kind[HOLD][T];
 } Scanner;
-typedef struct {uint8_t fixed[S], shade[S+1];} Row;
+typedef struct {uint8_t fixed[S], shade[S+1];uint32_t motion;} Row;
+// Follow uses the scanner's existing lookahead and retains only non-empty masks.
+enum { QUIET=48, HISTORY=QUIET+HOLD };
+typedef struct { uint8_t pose_bits[T/8], small[T/8]; } AcMask;
+static unsigned recent[HISTORY];
+static AcMask *masks;
+static uint32_t masks_used, masks_cap;
+static uint32_t *index_map;
+static int ac_enabled, ac_error;
+static void small_mark(const Scanner *s,AcMask *row,const AcMask *prev,int i,int n,int changed) {
+    if(changed<8 || changed>T/20 || i+1>=n)return;
+    // Exclude broad changes in the recent past or available lookahead.
+    for(int k=i>QUIET?i-QUIET:1;k<n;++k)if(recent[k%HISTORY]>T/20)return;
+    const uint16_t *a=s->age[1+i%HOLD], *b=s->age[1+(i+1)%HOLD], *c=i+4<n?s->age[1+(i+4)%HOLD]:NULL;
+    uint8_t seen[T]={0};
+    uint16_t queue[T];
+
+    for(int t=0;t<T;++t) {
+        if(a[t]!=1 || seen[t])continue;
+        int size=1,repeat=0,prior=0;
+        queue[0]=t;seen[t]=1;
+        for(int j=0;j<size;++j){
+            int q=queue[j];
+            repeat+=b[q]>=2 && c && c[q]<5;
+            // A nearby earlier pose remains evidence on the last drawing of a movement.
+            if(b[q]>=2 && (prev->pose_bits[q>>3] & (1u<<(q&7))))prior++;
+            int neighbors[4]={q%120?q-1:-1,q%120<119?q+1:-1,q-120,q+120};
+            for(int m=0;m<4;++m){
+                int p=neighbors[m];
+                if((unsigned)p<T && !seen[p] && a[p]==1){queue[size++]=p;seen[p]=1;}
+            }
+        }
+        int returning=prior>=3 && prior*5>=size;
+        if(size<6 || (!returning && (repeat<3 || repeat*3<size)))continue;
+
+        for(int j=0;j<size;++j) {
+            int q=queue[j];
+            if(s->kind[i%HOLD][q]!=2 || b[q]<2 || ((!c || c[q]>=5) && !returning))continue;
+            int adj=(q%120 && a[q-1]==1)+(q%120<119 && a[q+1]==1)+
+                    (q>=120 && a[q-120]==1)+(q<T-120 && a[q+120]==1);
+            if(adj<2)continue;
+            row->pose_bits[q>>3]|=(uint8_t)(1u<<(q&7));
+
+        }
+    }
+}
+static void mark_motion(const Scanner *s,Row *row,int i,int n) {
+    row->motion=0;
+    if (!ac_enabled || ac_error || !i) return;
+    const uint16_t *age=s->age[1+i%HOLD];
+    const AcMask empty={0};
+    const AcMask *prev=row[-1].motion ? &masks[row[-1].motion-1] : &empty;
+    AcMask next={0};
+    int changed=recent[i%HISTORY];
+    if(changed<T/8) {
+        small_mark(s,&next,prev,i,n,changed);
+        memcpy(next.small,next.pose_bits,T/8);
+    } else if(changed<=T*45/100 && i+4<n) {
+        for(int t=0;t<T;t++){
+            if(age[t]!=1 || s->kind[i%HOLD][t]!=2 || s->age[1+(i+1)%HOLD][t]<2 ||
+               s->age[1+(i+4)%HOLD][t]>=5)continue;
+            int adj=(t%120 && age[t-1]==1)+(t%120<119 && age[t+1]==1)+
+                    (t>=120 && age[t-120]==1)+(t<T-120 && age[t+120]==1);
+            if(adj>=3)next.pose_bits[t>>3]|=(uint8_t)(1u<<(t&7));
+        }
+    }
+    // A held copy can precede the drawing in coding order.
+    if(row[-1].motion)for(int t=0;t<T;t++)if(age[t]>=2 && age[t]<=3 && s->kind[i%HOLD][t]==2){
+        next.pose_bits[t>>3]|=prev->pose_bits[t>>3] & (1u<<(t&7));
+        next.small[t>>3]|=prev->small[t>>3] & (1u<<(t&7));
+    }
+    if(!memcmp(next.pose_bits,empty.pose_bits,T/8))return;
+    if(masks_used==masks_cap){
+        uint32_t cap=masks_cap?masks_cap*2:32;
+        AcMask *tmp=realloc(masks,(size_t)cap*sizeof(*tmp));
+        if(!tmp){ac_error=1;return;}
+        masks=tmp;masks_cap=cap;
+    }
+    masks[masks_used]=next;
+    row->motion=++masks_used;
+}
 static void classify(const Scanner *s, Row *row, int i, int count) {
+    mark_motion(s,row,i,count);
     int faint=0, busy=0, held=0;
     for(int cell=0; cell<S; ++cell) {
         int a=0,b=0,c=0,d=0,area=0;
@@ -40,8 +121,11 @@ static Scanner *state;
 static Row *rows;
 static int count, capacity;
 static uint8_t *shade_map, *static_map;
-int dw_scan_begin(void) {
+int dw_scan_begin(const EbConfig *cfg) {
     if (state || !IsProcessorFeaturePresent(PF_AVX2_INSTRUCTIONS_AVAILABLE)) return 0;
+    ac_enabled=cfg->config.tune==6 && cfg->config.enc_mode==6 && cfg->config.static_background==3 &&
+               !cfg->config.rate_control_mode && !cfg->config.pass;
+    memset(recent,0,sizeof recent);
     state = calloc(1, sizeof(*state));
     return state != NULL;
 }
@@ -60,6 +144,11 @@ int dw_scan_frame(const uint16_t *pixels) {
     // Saturate at the hold threshold to avoid overflow on long stills.
     for (int t = 0; t < T; ++t)
         if (state->age[slot+1][t] > HOLD) state->age[slot+1][t] = HOLD;
+    if(ac_enabled) {
+        unsigned changed=0;
+        if(i)for(int t=0;t<T;t++)changed+=state->age[slot+1][t]==1;
+        recent[i%HISTORY]=changed;
+    }
     if (i >= HOLD-1) classify(state, &rows[i-HOLD+1], i-HOLD+1, count);
     return 1;
 }
@@ -69,7 +158,7 @@ static int from_y4m(EbConfig *cfg) {
         cfg->frames_to_be_encoded < 1 || cfg->frames_to_be_skipped) return 0;
     int64_t start = _ftelli64(fp);
     uint16_t *pic = malloc(SAMPLES*sizeof(*pic));
-    int ok = pic && start >= 0 && dw_scan_begin();
+    int ok = pic && start >= 0 && dw_scan_begin(cfg);
     for (int64_t i=0; ok && i<cfg->frames_to_be_encoded; ++i) {
         char line[64];
         ok = fgets(line,sizeof line,fp) && !strcmp(line,"FRAME\n") &&
@@ -112,6 +201,23 @@ int dw_maps_bind(EbConfig *cfg) {
                 ((i && rows[i-1].fixed[j]) || (i+1<count && rows[i+1].fixed[j]));
         }
     }
+    if(ac_error)return 0;
+    if(ac_enabled && masks_used && static_map){
+        index_map=calloc((size_t)count,sizeof(*index_map));
+        if(!index_map)return 0;
+        for(int i=0;i<count;i++){
+            uint32_t id=rows[i].motion;
+            if(!id)continue;
+            index_map[i]=id;
+            // Exclude static and shade cells after temporal gating.
+            for(int t=0;t<T;t++){
+                int cell=(t/480)*30+(t%120)/4;
+                if(static_map[i*S+cell] || shade_map[i*(S+1)+1+cell])
+                    masks[id-1].pose_bits[t>>3]&=(uint8_t)~(1u<<(t&7));
+            }
+        }
+        dw_supply_ac(index_map,(const uint8_t*)masks,(size_t)masks_used*sizeof(*masks));
+    }
     free(rows); rows=NULL;
     audit("shade",shade_map,S+1);
     if(static_map) audit("static",static_map,S);
@@ -120,6 +226,9 @@ int dw_maps_bind(EbConfig *cfg) {
 }
 void dw_maps_free(void) {
     dw_supply_maps(NULL,NULL,0);
+    dw_supply_ac(NULL,NULL,0);
+    free(index_map);index_map=NULL;
+    free(masks);masks=NULL;masks_used=masks_cap=0;ac_enabled=ac_error=0;
     free(state); free(rows); free(shade_map); free(static_map);
     state=NULL; rows=NULL; shade_map=NULL; static_map=NULL; capacity=count=0;
 }
