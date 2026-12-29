@@ -694,7 +694,8 @@ static void av1_encode_loop(PictureControlSet* pcs, EncDecContext* ed_ctx, uint3
 
             DwVBoundary boundary;
             const DwVBoundary *input = NULL;
-            if (pcs->scs->static_config.live_boundary && is_16bit && bit_depth == EB_TEN_BIT &&
+            if ((pcs->scs->static_config.live_boundary || pcs->scs->static_config.blue_correction) &&
+                is_16bit && bit_depth == EB_TEN_BIT &&
                 !pcs->ppcs->is_ref && !blk_ptr->block_mi.skip_mode && pcs->input_frame16bit &&
                 md_ctx->sb_ptr && pcs->scs->sb_size == 64) {
                 const int x = round_origin_x >> 1, y = round_origin_y >> 1;
@@ -730,7 +731,32 @@ static void av1_encode_loop(PictureControlSet* pcs, EncDecContext* ed_ctx, uint3
                 md_ctx->cr_dc_sign_context,
                 blk_ptr->block_mi.mode,
                 md_ctx->full_lambda_md[(bit_depth == EB_TEN_BIT) ? EB_10_BIT_MD : EB_8_BIT_MD],
-                true, input);
+                true, pcs->scs->static_config.live_boundary ? input : NULL);
+            // Only complete, unsplit inter transforms. Keep the original V decision and warning untouched.
+            if (pcs->scs->static_config.blue_correction && input && is_inter && blk_ptr->block_mi.mode >= NEARESTMV && eob[1] && !tx_depth &&
+               component_mask==PICTURE_BUFFER_DESC_FULL_MASK && tx_width_uv>=8 && tx_height_uv>=8 &&
+               !svt_av1_is_lossless_segment(pcs,blk_ptr->segment_id)){
+                TxSize yt=tx_depth_to_tx_size[0][blk_geom->bsize];
+                if(tx_size_wide[yt]==2*tx_width_uv && tx_size_high[yt]==2*tx_height_uv){
+                    const EbPictureBufferDesc *pic=pcs->input_frame16bit;
+                    bool warning=*input->relay_warning;
+                    DwVBoundary u=*input;
+                    u.source=(const uint16_t*)pic->u_buffer+u.y*pic->u_stride+u.x;
+                    u.pred=(const uint16_t*)pred_samples->u_buffer+pred_cb_offset;
+                    u.ss=pic->u_stride; u.ps=pred_samples->u_stride;u.relay_warning=&warning;
+                    DwBlueContext c = {
+                        (const uint16_t*)input_samples->y_buffer+input_luma_offset,input->source,
+                        (const uint16_t*)pred_samples->y_buffer+pred_luma_offset,input->pred,
+                        input_samples->y_stride,input->ss,pred_samples->y_stride,input->ps,
+                        (int32_t*)inverse_quant_buffer->y_buffer+ed_ctx->coded_area_sb,
+                        (int32_t*)inverse_quant_buffer->v_buffer+ed_ctx->coded_area_sb_uv,
+                        eob[0],eob[2],yt,blk_ptr->tx_type[ed_ctx->txb_itr]};
+                    svt_aom_try_blue(pcs, md_ctx, &u, &c, qindex, seg_qp, tx_size_uv, blk_ptr->tx_type_uv,
+                        (int32_t*)coeff_samples_sb->u_buffer+ed_ctx->coded_area_sb_uv,
+                        (int32_t*)inverse_quant_buffer->u_buffer+ed_ctx->coded_area_sb_uv,
+                        eob[1]);
+                }
+            }
         }
 
         blk_ptr->u_has_coeff |= (eob[1] > 0) << ed_ctx->txb_itr;

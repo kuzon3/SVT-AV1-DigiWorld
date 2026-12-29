@@ -94,6 +94,10 @@ EbErrorType svt_aom_dlf_kernel_iter(void* context) {
     pcs->dlf_dist_dev              = -1;
     FrameHeader*   frm_hdr         = &pcs->ppcs->frm_hdr;
     bool           dlf_enable_flag = (bool)pcs->ppcs->dlf_ctrls.enabled;
+    // Final mode information is now available for right and bottom neighbors.
+    // Change only the stored bitstream coefficients, leaving filter search alone.
+    if (pcs->blue_pending)
+        svt_aom_finish_blue(pcs, true);
     const uint16_t tg_count        = pcs->ppcs->tile_group_cols * pcs->ppcs->tile_group_rows;
     // Move sb level lf to here if tile_parallel
     if ((dlf_enable_flag && !pcs->ppcs->dlf_ctrls.sb_based_dlf) ||

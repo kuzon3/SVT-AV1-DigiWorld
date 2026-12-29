@@ -144,6 +144,8 @@
 #define LUMINANCE_SELECTIVE_TOKEN "--luminance-selective"
 #define LUMINANCE_BUDGET_TOKEN "--luminance-budget"
 #define HALF_CHROMA_TOKEN "--half-chroma"
+#define BLUE_CORRECTION_TOKEN "--blue-correction"
+#define SPATIAL_DETAIL_BOOST_TOKEN "--spatial-detail-boost"
 #define LIVE_BOUNDARY_TOKEN "--live-boundary"
 #define LUMINANCE_TEMPORAL_TOKEN "--luminance-temporal"
 #define STATIC_BACKGROUND_TOKEN "--static-background"
@@ -1008,6 +1010,8 @@ ConfigDescription config_entry_specific[] = {
     {LUMINANCE_SELECTIVE_TOKEN, "Fade enabled luminance protection from mean Y 48 to 128, default is 0 [0-1]"},
     {LUMINANCE_BUDGET_TOKEN, "Estimated extra rate allowed per protected frame in percent, 0 disables the limit [0-100]"},
     {HALF_CHROMA_TOKEN, "Conditional -12 chroma offsets [0-1]. Tunes 1-5 opt in with 1, Animation Live defaults on. Uses compatible Live or a 64-pixel ROI"},
+    {BLUE_CORRECTION_TOKEN, "Blue Correction [0-1, default 0]. Delayed U seam correction on eligible 64x64 non-reference pictures, tunes 1-6, single-pass lossy 10-bit CRF/CQP"},
+    {SPATIAL_DETAIL_BOOST_TOKEN, "Spatial Detail Boost [0-1, default 0]. Paired chroma offsets and isolated highlights on eligible 64x64 non-reference pictures, tunes 1-6, single-pass CRF/CQP"},
     {LIVE_BOUNDARY_TOKEN, "Focus + Relay V edge protection [0-1], on by default for 10-bit single-pass Animation CRF/CQP"},
     {LUMINANCE_TEMPORAL_TOKEN, "Selective budget policy, 0 fixed (default), 1 Guarded, 2 Balanced"},
     {STATIC_BACKGROUND_TOKEN, "0 disabled (default), 1 reserved (warns and uses 2), 2 Uniform, 3 Refined Large, 4 Large (ignores --mbr). Tunes 1-6 honor manual luminance overrides"},
@@ -1265,6 +1269,8 @@ ConfigEntry config_entry[] = {
     {LUMINANCE_SELECTIVE_TOKEN, "LuminanceSelective", set_cfg_generic_token},
     {LUMINANCE_BUDGET_TOKEN, "LuminanceBudget", set_cfg_generic_token},
     {HALF_CHROMA_TOKEN, "HalfChroma", set_cfg_generic_token},
+    {BLUE_CORRECTION_TOKEN, "BlueCorrection", set_cfg_generic_token},
+    {SPATIAL_DETAIL_BOOST_TOKEN, "SpatialDetailBoost", set_cfg_generic_token},
     {LIVE_BOUNDARY_TOKEN, "LiveBoundary", set_cfg_generic_token},
     {LUMINANCE_TEMPORAL_TOKEN, "LuminanceTemporal", set_cfg_generic_token},
     {STATIC_BACKGROUND_TOKEN, "StaticBackground", set_cfg_generic_token},

@@ -10,6 +10,7 @@
 * PATENTS file, you can obtain it at https://www.aomedia.org/license/patent-license.
 */
 
+#include <stdlib.h>
 #include "definitions.h"
 #include "full_loop.h"
 #include "transforms.h"
@@ -3021,4 +3022,267 @@ uint8_t svt_aom_do_md_recon(PictureParentControlSet* pcs, ModeDecisionContext* c
     }
 
     return do_recon;
+}
+
+// Blue Correction. Score a single U AC edit with the luma and V reconstructions held fixed.
+static int blue_source(int u,int v) {
+    if (u < 608) return 0;
+    u-=512;v-=512;
+    // B exceeds R and G by 32 display levels in the source (limited Rec.709).
+    return (18556*u-15748*v)*255>=32*896*10000 && (20429*u+4681*v)*255>=32*896*10000;
+}
+static int preview_blue_plane(const uint16_t *pred,int stride,int32_t *dq,uint16_t n,
+                              TxSize tx,TxType ty,PlaneType plane,uint16_t *out){
+    int w=tx_size_wide[tx],h=tx_size_high[tx];
+    if(!n){
+        for(int i=0;i<h;i++)memcpy(out+i*w,pred+i*stride,w*sizeof(*out));
+        return 1;
+    }
+    return svt_aom_inv_transform_recon(dq,CONVERT_TO_BYTEPTR((uint16_t*)pred),stride,
+        CONVERT_TO_BYTEPTR(out),w,tx,EB_TEN_BIT,ty,plane,n,0)==EB_ErrorNone;
+}
+// Fixed Y and V contribution to the green residual at each 4:2:0 site.
+// Units are 1/4096 of a chroma code, approximating 896/876*dY - .187324*dU - .468124*dV.
+static int green_base(const DwBlueContext *c,TxSize tx,TxType ty,int *fixed){
+    DECLARE_ALIGNED(32,uint16_t,Y[4096]);
+    DECLARE_ALIGNED(32,uint16_t,V[1024]);
+    if(!preview_blue_plane(c->py,c->py_stride,c->dy,c->ey,c->yt,c->yy,PLANE_TYPE_Y,Y) ||
+       !preview_blue_plane(c->pv,c->pv_stride,c->dv,c->ev,tx,ty,PLANE_TYPE_UV,V))return 0;
+    int w=tx_size_wide[tx],h=tx_size_high[tx];
+    for(int y=0;y<h;y++)for(int x=0;x<w;x++){
+        int z=y*w+x,dy=0;
+        for(int i=0;i<2;i++)for(int j=0;j<2;j++)
+            dy+=Y[(2*y+i)*2*w+2*x+j]-c->sy[(2*y+i)*c->sy_stride+2*x+j];
+        fixed[z]=1047*dy-1917*(V[z]-c->sv[y*c->sv_stride+x]);
+    }
+    return 1;
+}
+static int green_ok(const int *fixed,const DwVBoundary *edge,const uint16_t *old,const uint16_t *edit,int w,int h){
+    int64_t gain=0;int l1=0;
+    for(int y=0;y<h;y++)for(int x=0;x<w;x++){
+        int z=y*w+x;
+        if(old[z]==edit[z])continue;
+        int offset=fixed[z]+767*edge->source[y*edge->ss+x];
+        int a=abs(offset-767*old[z]),b=abs(offset-767*edit[z]);
+        if(b>a+7196)return 0; // no individual increase above half an 8-bit green level
+        l1+=a-b;
+        gain+=(int64_t)(a-b)*(a+b);
+    }
+    return gain>=0 && l1>=0;
+}
+
+// Look for new, supported low-amplitude steps within the repaired transform.
+// Require a smooth source and nearly flat shoulders in reconstruction.
+static int blue_plateau(const uint16_t *s,const uint16_t *r,int ss,int rs,int st){
+    int j=r[0]-r[-rs],m=abs(j),d=s[0]-s[-ss];
+    if(m<3 || m>=16 || abs(d)>4 || m<abs(d)+2 ||
+       abs(r[0]-r[rs])>1 || abs(r[-rs]-r[-2*rs])>1)return 0;
+    int a=s[-ss],b=s[0],l=s[-3*ss],h=s[2*ss];
+    if(abs(h-l)>28 || abs((a-l)-(h-b))>12 || abs(a-l)>18 || abs(h-b)>18 ||
+       (j>0?h-l:l-h)<-4 || abs(2*b-s[st]-s[-st])>12 ||
+       abs(2*a-s[-ss+st]-s[-ss-st])>12 || abs(s[st]-s[-st])>24 ||
+       abs(s[-ss+st]-s[-ss-st])>24)return 0;
+    return j>0?1:-1;
+}
+static int blue_steps(const uint16_t *s,int ss,const uint16_t *r,int w,int h){
+    int hits=0;
+    for(int a=0;a<2;a++){
+        int n=a?h:w,t=a?w:h,src=a?ss:1,tan=a?1:ss,rec=a?w:1,along=a?1:w;
+        for(int i=3;i<n-2;i++){
+            int prev=0,run=0;
+            for(int k=1;k<t-1;k++){
+                int b=blue_plateau(s+i*src+k*tan,r+i*rec+k*along,src,rec,tan);
+                run=b?(b==prev?run+1:1):0;
+                if(run>=3)hits+=run==3?3:1;
+                prev=b;
+            }
+        }
+    }
+    return hits;
+}
+
+
+// Only pointers into the current picture and immutable scan tables survive
+// until DLF. Never retain a worker scratch buffer or a predictor here.
+typedef struct DwBlueEdit {
+    struct DwBlueEdit* next;
+    SuperBlock*        sb;
+    int32_t*           levels;
+    const int16_t*     scan;
+    int                block, x, y, w, h, end, stop, pos, before, level;
+} DwBlueEdit;
+
+static bool blue_intra_neighbor(const PictureControlSet* pcs, int x, int y) {
+    if (x < 0 || y < 0 || 4 * x >= pcs->ppcs->frame_width || 4 * y >= pcs->ppcs->frame_height)
+        return false;
+    const MbModeInfo* mi = pcs->mi_grid_base[y * pcs->mi_stride + x];
+    return !mi || is_intra_mode(mi->block_mi.mode);
+}
+
+static void blue_commit(PictureControlSet* pcs, const DwBlueEdit* e) {
+    // Chroma samples to 4x4 luma mode-info units. Include both corners.
+    const int x = e->x / 2, y = e->y / 2, w = e->w / 2, h = e->h / 2;
+    for (int i = -1; i <= w; ++i)
+        if (blue_intra_neighbor(pcs, x + i, y + h))
+            return;
+    for (int i = -1; i < h; ++i)
+        if (blue_intra_neighbor(pcs, x + w, y + i))
+            return;
+    if (e->block >= e->sb->final_blk_cnt)
+        return;
+    EcBlkStruct* blk = &e->sb->final_blk_arr[e->block];
+    if (blk->eob.u[0] != e->end || (e->stop == e->end && e->levels[e->pos] != e->before))
+        return;
+    for (int i = e->end; i < e->stop; ++i)
+        e->levels[e->scan[i]] = 0;
+    e->levels[e->pos] = e->level;
+    blk->eob.u[0] = (uint16_t)e->stop;
+}
+
+// Called after all coding workers have finished, or during destruction.
+void svt_aom_finish_blue(PictureControlSet* pcs, bool apply) {
+    while (pcs->blue_pending) {
+        DwBlueEdit* edit = pcs->blue_pending;
+        pcs->blue_pending = edit->next;
+        if (apply)
+            blue_commit(pcs, edit);
+        free(edit);
+    }
+}
+static void blue_search(ModeDecisionContext *ctx,PictureControlSet *pcs, const DwVBoundary *edge, TxSize tx, TxType ty, int end, const int16_t *scan,
+                       int32_t *q, const int32_t *dq, const QmVal *iq, int ac, int shift, const DwBlueContext *c) {
+    const uint16_t *s=edge->source, *p=edge->pred;
+    int w=tx_size_wide[tx], h=tx_size_high[tx];
+    if(!s || !p || !end || w>32 || h>32 || w<8 || h<8 || end>w*h)return;
+    int left=edge->left, top=edge->top, ss=edge->ss, ps=edge->ps;
+    if(!left && !top)return;
+    // Skip neutral chroma and natural source edges before doing inverse transforms.
+    int fixed[1024],oldsteps=-1;
+    if(2*(edge->x+w)>pcs->ppcs->frame_width || 2*(edge->y+h)>pcs->ppcs->frame_height ||
+       pcs->ppcs->is_ref || pcs->ppcs->frm_hdr.allow_intrabc ||
+       pcs->scs->static_config.recon_enabled || pcs->scs->static_config.stat_report)return;
+    int potential=0;
+    if(left)for(int y=0;y<h;y++)
+        potential+=blue_source(s[y*ss],c->sv[y*c->sv_stride]) && abs(s[y*ss]-s[y*ss-1])<=8;
+    if(top)for(int x=0;x<w;x++)
+        potential+=blue_source(s[x],c->sv[x]) && abs(s[x]-s[x-ss])<=8;
+    if(potential<3)return;
+
+    DECLARE_ALIGNED(32,int32_t,tmp[1024]);
+    DECLARE_ALIGNED(32,uint16_t,rec[2][1024]);
+    int best=-1,bq=0,stop=end,oldmarks=0;
+    int64_t bestscore=0;
+    bool high_drift = false;
+    int risk=0;
+    // Do not remove an existing level or change DC. Permit one new AC level.
+    const int limit=MIN(w*h,96);
+    memcpy(tmp,dq,w*h*sizeof(*dq));
+    for(int k=end;k<w*h;k++)tmp[scan[k]]=0;
+    for(int j=0;j<2*limit-1;j++){
+        int k=(j+1)/2,pos=scan[k],level=0,val=0;
+        if(k){
+            int weight=iq?iq[pos]:(1<<AOM_QM_BITS);
+            int step=(ac*weight+(1<<(AOM_QM_BITS-1)))>>AOM_QM_BITS;
+            level=(k>=end?0:q[pos])+((j&1)?1:-1);
+            if(step<=0 || !level || abs(level)>32767)continue;
+            int v=(int)(((int64_t)abs(level)*step)>>shift);
+            if(!v || v>131071)continue;
+            val=level<0?-v:v;
+            tmp[pos]=val;
+        }
+        svt_aom_inv_transform_recon(tmp,CONVERT_TO_BYTEPTR((uint16_t*)p),ps,
+            CONVERT_TO_BYTEPTR(rec[j!=0]),w,tx,EB_TEN_BIT,ty,PLANE_TYPE_UV,MAX(end,k+1),0);
+        if(!j){
+            int own=0;
+            for(int a=0;a<2;a++){
+                if(a?!top:!left)continue;
+                for(int u=0;u<(a?w:h);u++){
+                    int b=a?u:u*ss, z=a?u:u*w, o=a?u-ps:u*ps-1;
+                    int src=s[b], prev=s[b-(a?ss:1)], dec=rec[0][z];
+                    if(blue_source(src,c->sv[a?u:u*c->sv_stride]) && dw_crossing(src-prev,dec-p[o])){
+                        oldmarks++;
+                        own+=abs(dec-src)>abs(p[o]-prev);
+                    }
+                }
+            }
+            if(oldmarks<4 || own*2<oldmarks)return;
+            if(!green_base(c,tx,ty,fixed))return;
+            risk=dw_outgoing_risk(pcs,edge,w,h);
+            continue;
+        }
+        tmp[pos]=k<end?dq[pos]:0;
+        int gain=0,rim=0,tail=0,gone=0,invalid=0,drop=0;
+        for(int y=0;y<h && !invalid;y++)for(int x=0;x<w;x++){
+            int z=y*w+x, b=y*ss+x, orig=s[b], u=rec[0][z], v=rec[1][z];
+            if(u==v)continue;
+            int e=u-orig,g=v-orig,change=e*e-g*g;
+            gain+=change;tail+=(abs(e)>=16)-(abs(g)>=16);
+            if(x==w-1 || y==h-1 || (!x&&!left) || (!y&&!top))rim+=change;
+            if(abs(v-u)>12){invalid=1;break;}
+            for(int axis=0;axis<2;axis++){
+                if(axis?y||!top:x||!left)continue;
+                int po=p[y*ps+x-(axis?ps:1)],d=orig-s[b-(axis?ss:1)];
+                int was=dw_crossing(d,u-po),now=dw_crossing(d,v-po);
+                if(now&&!was){invalid=1;break;}
+                if(abs(d)<=8)drop+=abs(u-po-d)-abs(v-po-d);
+                if(blue_source(orig,c->sv[y*c->sv_stride+x]))gone+=was-now;
+            }
+        }
+        if(invalid || gain<=0 || rim<0 || tail<0 || drop<=0 || gone<1)continue;
+        // Forbid a new sharp sample pair anywhere inside the transform.
+        for(int y=0;y<h && !invalid;y++)for(int x=0;x<w;x++){
+            int z=y*w+x,b=y*ss+x;
+            for(int a=0;a<2;a++){
+                if(a?!y:!x)continue;
+                int o=z-(a?w:1),d=s[b]-s[b-(a?ss:1)];
+                if(dw_crossing(d,rec[1][z]-rec[1][o])&&!dw_crossing(d,rec[0][z]-rec[0][o])){
+                    invalid=1;break;
+                }
+            }
+        }
+        int64_t score=gone*32768LL+drop*32LL+gain+rim-8*MAX(0,k-end);
+        if(!invalid && risk){
+            int cost=dw_edge_cost(pcs,edge,rec[0],rec[1],w,h);
+            // Retain the unmodified transform if no candidate has a positive balance.
+            const int weight=1024;
+            score-=(int64_t)weight*risk*cost/256;
+        }
+        if(!invalid && score>0){
+            if(!green_ok(fixed,edge,rec[0],rec[1],w,h))continue;
+        }
+        if(!invalid && score>bestscore){
+            if(oldsteps<0)oldsteps=blue_steps(s,ss,rec[0],w,h);
+            if(blue_steps(s,ss,rec[1],w,h)>oldsteps)continue;
+            high_drift=dw_high_edge_drift(pcs,edge,rec[0],rec[1],w,h,gain);
+            bestscore=score;best=pos;bq=level;stop=MAX(end,k+1);
+        }
+    }
+    if(best>=0&&!dw_relay_veto(pcs,edge,high_drift)){
+        DwBlueEdit* e = malloc(sizeof(*e));
+        if (!e)
+            return; // Keep the unmodified coefficient on allocation failure.
+        *e = (DwBlueEdit){NULL, ctx->sb_ptr, q, scan, ctx->sb_ptr->final_blk_cnt, edge->x, edge->y,
+                          w, h, end, stop, best, stop == end ? q[best] : 0, bq};
+        // One short critical section per successful proposal. No shared state
+        // across pictures or encoder instances. Entropy coding starts later.
+        svt_block_on_mutex(pcs->entropy_coding_pic_mutex);
+        e->next = pcs->blue_pending;
+        pcs->blue_pending = e;
+        svt_release_mutex(pcs->entropy_coding_pic_mutex);
+    }
+}
+
+void svt_aom_try_blue(PictureControlSet* pcs, ModeDecisionContext* ctx, const DwVBoundary* edge,
+                      const DwBlueContext* c, int qindex, int seg, TxSize tx, TxType ty, int32_t* q,
+                      const int32_t* dq, uint16_t end) {
+    const QuantizationParams *qp=&pcs->ppcs->frm_hdr.quantization_params;
+    int idx=pcs->ppcs->frm_hdr.delta_q_params.delta_q_present?qindex:qp->base_q_idx;
+    idx=CLIP3(0,255,idx+seg);
+    if(idx<=0)return;
+    int qm=(IS_2D_TRANSFORM(ty)&&qp->using_qmatrix)?qp->qm[PLANE_U]:NUM_QM_LEVELS-1;
+    const QmVal *iq=pcs->ppcs->giqmatrix[qm][PLANE_U][aom_av1_get_adjusted_tx_size(tx)];
+    MacroblockPlane plane;
+    set_quant_rows(&plane,pcs->scs->enc_ctx,EB_TEN_BIT,PLANE_U,CLIP3(0,255,idx+qp->delta_q_ac[PLANE_U]));
+    const ScanOrder *order=get_scan_order(tx,ty);
+    blue_search(ctx,pcs,edge,tx,ty,end,order->scan,q,dq,iq,plane.dequant_qtx[1],av1_get_tx_scale_tab[tx],c);
 }

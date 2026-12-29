@@ -194,6 +194,8 @@ typedef struct SbRcFrame {
     double  size_ratio; // estimated size of the coded mix relative to the plan
 } SbRcFrame;
 
+#define DW_GROUP_MAX_BLOCKS 1024
+
 typedef struct PictureControlSet {
     /*!< Pointer to the dtor of the struct*/
     EbDctor                    dctor;
@@ -221,6 +223,8 @@ typedef struct PictureControlSet {
     EbColorFormat    color_format;
     EncDecSegments** enc_dec_segment_ctrl;
     uint16_t         enc_dec_coded_sb_count;
+    uint64_t         dw_group_mask[DW_GROUP_MAX_BLOCKS / 64];
+    bool             dw_isolated_boost; // Only this picture's own isolated delta-Q enables the search.
 
     // Entropy Process Rows
     EntropyTileInfo** ec_info;
@@ -395,6 +399,9 @@ typedef struct PictureControlSet {
 
     FRAME_CONTEXT*                  ec_ctx_array;
     FRAME_CONTEXT                   md_frame_context;
+    // Owned by this picture until all superblocks finish. The first member is
+    // the list link so the destructor can also discard unfinished proposals.
+    struct DwBlueEdit*              blue_pending;
 #ifdef DW_MEDIA
     DwAcFrame ac;
 #endif
@@ -1351,6 +1358,7 @@ EbErrorType b64_geom_init(struct SequenceControlSet* scs, uint16_t width, uint16
 EbErrorType sb_geom_init(struct SequenceControlSet* scs, uint16_t width, uint16_t height, SbGeom** sb_geoms);
 EbErrorType alloc_sb_geoms(SbGeom** geom, int width, int height);
 void        free_sb_geoms(SbGeom* geom);
+void        svt_aom_finish_blue(PictureControlSet* pcs, bool apply);
 void        copy_sb_geoms(SbGeom* dst_geom, SbGeom* src_geom, uint16_t width, uint16_t height);
 
 #ifdef __cplusplus

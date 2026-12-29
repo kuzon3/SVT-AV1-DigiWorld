@@ -4152,6 +4152,12 @@ static void set_param_based_on_input(SequenceControlSet* scs) {
     if (scs->static_config.static_background >= 3 || scs->static_config.live_boundary) {
         scs->super_block_size = 64;
     }
+    if (scs->static_config.blue_correction) {
+        if (scs->super_block_size == 64)
+            SVT_INFO("SVT [config]: Blue Correction enabled (delayed U, 608)\n");
+        else
+            SVT_WARN("Blue Correction inactive with 128x128 superblocks\n");
+    }
     // Set config info related to SB size
     if (scs->super_block_size == 128) {
         scs->seq_header.sb_size      = BLOCK_128X128;
@@ -4876,6 +4882,8 @@ static void copy_api_from_app(SequenceControlSet* scs, EbSvtAv1EncConfiguration*
     scs->static_config.luminance_budget        = config_struct->luminance_budget;
     scs->static_config.live_boundary           = config_struct->live_boundary;
     scs->static_config.half_chroma             = config_struct->half_chroma;
+    scs->static_config.spatial_detail_boost    = config_struct->spatial_detail_boost;
+    scs->static_config.blue_correction         = config_struct->blue_correction;
     scs->static_config.luminance_temporal      = config_struct->luminance_temporal;
     scs->static_config.static_background       = config_struct->static_background;
     scs->static_config.shade_boost             = config_struct->shade_boost;
@@ -5111,6 +5119,26 @@ static EbErrorType apply_digiworld_profile(EbSvtAv1EncConfiguration* cfg) {
             SVT_ERROR("Animation requires single-pass lossy CRF/CQP\n");
             return EB_ErrorBadParameter;
         }
+    }
+    if (cfg->blue_correction) {
+        if (cfg->tune < TUNE_PSNR || cfg->tune > TUNE_ANIMATION || cfg->encoder_bit_depth != EB_TEN_BIT ||
+            cfg->rate_control_mode != SVT_AV1_RC_MODE_CQP_OR_CRF || cfg->pass || cfg->lossless) {
+            SVT_ERROR("Blue Correction requires tune 1-6 and single-pass lossy 10-bit CRF/CQP\n");
+            return EB_ErrorBadParameter;
+        }
+        if (cfg->recon_enabled || cfg->stat_report) {
+            SVT_ERROR("Blue Correction cannot be used with encoder reconstruction output or statistics. "
+                      "Decode the finished stream to measure it.\n");
+            return EB_ErrorBadParameter;
+        }
+    }
+    if (cfg->spatial_detail_boost) {
+        if (cfg->tune < TUNE_PSNR || cfg->tune > TUNE_ANIMATION ||
+            cfg->rate_control_mode != SVT_AV1_RC_MODE_CQP_OR_CRF || cfg->pass || cfg->lossless) {
+            SVT_ERROR("Spatial Detail Boost requires tune 1-6 and single-pass lossy CRF/CQP\n");
+            return EB_ErrorBadParameter;
+        }
+        SVT_INFO("SVT [config]: Spatial Detail Boost enabled (Paired + Isolated)\n");
     }
     // Static profiles and Animation share defaults. Explicit settings win regardless
     // of argument order, including an explicit zero for a prerequisite of Guarded.

@@ -2401,6 +2401,8 @@ static void write_delta_q(AomWriteBitBuffer* wb, int32_t delta_q) {
 
 // separate_uv_delta_q of the sequence header: whether frame headers carry diff_uv_delta
 static bool get_separate_uv_delta_q(const SequenceControlSet* scs) {
+    if (scs->static_config.spatial_detail_boost)
+        return true;
     return scs->static_config.chroma_u_ac_qindex_offset != scs->static_config.chroma_v_ac_qindex_offset ||
         scs->static_config.chroma_u_dc_qindex_offset != scs->static_config.chroma_v_dc_qindex_offset;
 }
@@ -2430,7 +2432,9 @@ static void encode_quantization(const PictureParentControlSet* const pcs, AomWri
     if (frm_hdr->quantization_params.using_qmatrix) {
         svt_aom_wb_write_literal(wb, frm_hdr->quantization_params.qm[PLANE_Y], QM_LEVEL_BITS);
         svt_aom_wb_write_literal(wb, frm_hdr->quantization_params.qm[PLANE_U], QM_LEVEL_BITS);
-        if (!diff_uv_delta) {
+        // AV1 signals the V matrix whenever the sequence permits separate U/V deltas,
+        // even on frames whose U and V offsets happen to match.
+        if (!separate_uv_delta_q) {
             assert(frm_hdr->quantization_params.qm[PLANE_U] == frm_hdr->quantization_params.qm[PLANE_V]);
         } else {
             svt_aom_wb_write_literal(wb, frm_hdr->quantization_params.qm[PLANE_V], QM_LEVEL_BITS);

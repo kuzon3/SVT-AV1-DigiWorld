@@ -1151,6 +1151,9 @@ typedef struct EbSvtAv1EncConfiguration {
 
     uint8_t animation_user_opts; // SVT_AV1_USER_* bits. Set automatically by the parameter parser.
     bool    half_chroma; // Conditional -12 chroma offsets on supported ROI input.
+    bool    spatial_detail_boost; // Opt-in paired chroma offsets and isolated highlight protection.
+
+    bool    blue_correction; // Optional delayed U correction on non-reference frames.
 
     // clang-format off
     /* Add 128 Byte Padding to Struct to avoid changing the size of the public configuration struct */
@@ -1178,6 +1181,8 @@ typedef struct EbSvtAv1EncConfiguration {
         - sizeof(uint8_t) // live_boundary
         - sizeof(uint8_t) // animation_user_opts
         - sizeof(bool) // half_chroma
+        - sizeof(bool) // spatial_detail_boost
+        - sizeof(bool) // blue_correction
     ];
     // clang-format on
 } EbSvtAv1EncConfiguration;

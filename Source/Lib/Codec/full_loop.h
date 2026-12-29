@@ -45,6 +45,20 @@ void svt_aom_get_block_txb_ctx(PictureControlSet* pcs, ModeDecisionContext* ctx,
                                uint32_t x, uint32_t y, BlockSize plane_bsize, TxSize tx_size, int16_t* txb_skip_ctx,
                                int16_t* dc_sign_ctx);
 
+// Prediction and transform data are borrowed for the duration of the preview only.
+typedef struct DwBlueContext {
+    const uint16_t *sy, *sv, *py, *pv;
+    int             sy_stride, sv_stride, py_stride, pv_stride;
+    int32_t        *dy, *dv;
+    uint16_t        ey, ev;
+    TxSize          yt;
+    TxType          yy;
+} DwBlueContext;
+
+void svt_aom_try_blue(PictureControlSet* pcs, ModeDecisionContext* ctx, const DwVBoundary* edge,
+                      const DwBlueContext* c, int qindex, int seg, TxSize tx, TxType ty, int32_t* q,
+                      const int32_t* dq, uint16_t end);
+
 extern const int av1_get_tx_scale_tab[TX_SIZES_ALL];
 #ifdef __cplusplus
 }

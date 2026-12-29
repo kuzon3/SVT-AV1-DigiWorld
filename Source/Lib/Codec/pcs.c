@@ -136,6 +136,7 @@ static void picture_control_set_dctor(EbPtr p) {
     PictureControlSet* obj      = (PictureControlSet*)p;
     uint16_t           tile_cnt = obj->tile_row_count * obj->tile_column_count;
     uint8_t            depth;
+    svt_aom_finish_blue(obj, false);
     svt_av1_hash_table_destroy(&obj->hash_table);
     EB_FREE_ALIGNED_ARRAY(obj->tpl_mvs);
     EB_DELETE_PTR_ARRAY(obj->enc_dec_segment_ctrl, tile_cnt);
@@ -485,6 +486,7 @@ static EbErrorType picture_control_set_ctor(PictureControlSet* object_ptr, EbPtr
     object_ptr->tile_column_count = init_data_ptr->tile_column_count;
 
     object_ptr->dctor = picture_control_set_dctor;
+    object_ptr->blue_pending = NULL;
 
     memset(&object_ptr->hash_table, 0, sizeof(object_ptr->hash_table));
 

@@ -667,7 +667,8 @@ EbErrorType svt_av1_verify_settings(SequenceControlSet* scs) {
     // tools, since TPL and the static ceilings need random-access pictures.
     if (config->tune == TUNE_IQ && config->pred_structure == RANDOM_ACCESS) {
         const bool requested = config->luminance_protection || config->static_background || config->shade_boost ||
-            config->live_roi || config->live_boundary || config->half_chroma || config->auto_tiling;
+            config->live_roi || config->live_boundary || config->half_chroma || config->auto_tiling ||
+            config->spatial_detail_boost || config->blue_correction;
         if (!requested || config->pass || config->lossless || config->rate_control_mode != SVT_AV1_RC_MODE_CQP_OR_CRF) {
             SVT_ERROR("Tune IQ only supports all-intra or low delay by default. Random access requires an enabled "
                       "DigiWorld control and single-pass lossy CRF/CQP.\n");
@@ -1074,6 +1075,8 @@ EbErrorType svt_av1_set_default_params(EbSvtAv1EncConfiguration* config_ptr) {
     config_ptr->live_roi                 = 0;
     config_ptr->animation_user_opts      = 0;
     config_ptr->half_chroma              = false;
+    config_ptr->spatial_detail_boost     = false;
+    config_ptr->blue_correction          = false;
     config_ptr->qp                       = DEFAULT_QP;
     config_ptr->use_qp_file              = false;
     config_ptr->use_fixed_qindex_offsets = 0;
@@ -2632,6 +2635,8 @@ static EbErrorType enc_parse_parameter(EbSvtAv1EncConfiguration* config_struct, 
         {"auto-tiling", &config_struct->auto_tiling},
         {"luminance-protection", &config_struct->luminance_protection},
         {"half-chroma", &config_struct->half_chroma},
+        {"spatial-detail-boost", &config_struct->spatial_detail_boost},
+        {"blue-correction", &config_struct->blue_correction},
         {"luminance-selective", &config_struct->luminance_selective},
         {"lossless", &config_struct->lossless},
         {"avif", &config_struct->avif},

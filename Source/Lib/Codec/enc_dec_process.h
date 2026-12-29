@@ -90,6 +90,9 @@ THREAD_FUNC_RETURN svt_aom_mode_decision_kernel(void* input_ptr);
 // tile groups run concurrently, so this is called before the tasks of a coding pass are posted.
 void svt_aom_reset_enc_dec_pic_state(PictureControlSet* pcs);
 
+// Apply paired offsets before quantization matrices and frame rate tables are initialized.
+void svt_aom_apply_spatial_detail_boost(PictureControlSet* pcs);
+
 // Computes the SSIM score from the five per-block integer sums (used by the C and
 // SIMD svt_ssim_* kernels).
 double svt_aom_similarity(uint32_t sum_s, uint32_t sum_r, uint32_t sum_sq_s, uint32_t sum_sq_r, uint32_t sum_sxr,

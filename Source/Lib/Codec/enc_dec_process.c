@@ -131,7 +131,211 @@ static void reset_segmentation_map(SegmentationNeighborMap* segmentation_map) {
     }
 }
 
+static bool dw_region_has_offset(const PictureControlSet* pcs, int x, int y) {
+    const PictureParentControlSet* p = pcs->ppcs;
+    // Leave existing quantizer offsets, including static protection, alone.
+    const SegmentationParams* seg = &p->frm_hdr.segmentation_params;
+    if (p->roi_map_evt && seg->segmentation_enabled) {
+        const int cell = pcs->scs->static_config.roi_map_block_size;
+        if (cell < 1 || !p->roi_map_evt->b64_seg_map)
+            return true;
+        const int stride = (pcs->scs->max_input_luma_width + cell - 1) / cell;
+        for (int row = y / cell; row <= (y + 63) / cell; ++row) {
+            for (int col = x / cell; col <= (x + 63) / cell; ++col) {
+                const unsigned id = p->roi_map_evt->b64_seg_map[row * stride + col];
+                if (id >= MAX_SEGMENTS || seg->feature_data[id][SEG_LVL_ALT_Q])
+                    return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Spatial Guarded (Group). Only consider complete 64x64 blocks with weak
+// motion prediction and detail distributed across many 8x8 cells.
+static bool dw_group_candidate(const PictureControlSet* pcs, int index, int x, int y) {
+    const PictureParentControlSet* p   = pcs->ppcs;
+    const EbPictureBufferDesc*     pic = p->enhanced_pic;
+    const uint32_t                 sad = p->rc_me_distortion[index];
+    if (sad < 4096 * 4 || sad >= 4096 * 256 || x + 64 > pic->width || y + 64 > pic->height)
+        return false;
+
+    if (dw_region_has_offset(pcs, x, y))
+        return false;
+
+    const int      stride = pic->y_stride;
+    const uint8_t* src    = pic->y_buffer + y * stride + x;
+    int detail = 0, flat = 0, strong = 0;
+    for (int by = 0; by < 64; by += 8) {
+        for (int bx = 0; bx < 64; bx += 8) {
+            const uint8_t* cell = src + by * stride + bx;
+            int edges = 0, lo = 255, hi = 0;
+            for (int j = 0; j < 8; j += 2) {
+                for (int k = 0; k < 8; k += 2) {
+                    const uint8_t* a = cell + j * stride + k;
+                    lo = MIN(lo, a[0]);
+                    hi = MAX(hi, a[0]);
+                    edges += abs(a[0] - a[1]) + abs(a[0] - a[stride]) >= 7;
+                }
+            }
+            detail += edges >= 3 && hi - lo >= 14;
+            strong += edges >= 6 && hi - lo >= 24;
+            flat += hi - lo <= 7;
+        }
+    }
+    return detail >= 32 && flat <= 14 && strong >= 9;
+}
+
+// Paired chroma offsets are frame-wide. Require dense, poorly predicted blocks
+// with strong V transitions in at least 1% of the picture (minimum two).
+static bool dw_has_chroma_detail(const PictureControlSet* pcs, int cols, int minimum) {
+    const PictureParentControlSet* p   = pcs->ppcs;
+    const EbPictureBufferDesc*     pic = p->enhanced_pic;
+    int hot = 0;
+    for (int i = 0; i < p->b64_total_count; ++i) {
+        const int x = (i % cols) * 64;
+        const int y = (i / cols) * 64;
+        if (!dw_group_candidate(pcs, i, x, y))
+            continue;
+        const uint8_t* v = pic->v_buffer + (y / 2) * pic->v_stride + x / 2;
+        int edges = 0;
+        for (int r = 0; r < 32; r += 2) {
+            for (int c = 0; c < 32; c += 2) {
+                const int a = r * pic->v_stride + c;
+                edges += abs(v[a] - v[a + 1]) + abs(v[a] - v[a + pic->v_stride]) >= 5;
+            }
+        }
+        if (edges >= 8 && ++hot >= minimum)
+            return true;
+    }
+    return false;
+}
+
+// Bright blue transitions outside the dense texture selection. Sample aligned
+// Y and U on the same grid used in the Paired + Isolated comparison.
+static bool dw_isolated_candidate(const PictureControlSet* pcs, int i, int x, int y) {
+    const EbPictureBufferDesc* pic = pcs->ppcs->enhanced_pic;
+    if (x + 64 > pic->width || y + 64 > pic->height || dw_region_has_offset(pcs, x, y))
+        return false;
+
+    const uint8_t* luma = pic->y_buffer + y * pic->y_stride + x;
+    const uint8_t* u    = pic->u_buffer + (y / 2) * pic->u_stride + x / 2;
+    int lit = 0, cool = 0, high = 0, low = 255;
+    for (int r = 0; r < 32; r += 2) {
+        for (int c = 0; c < 32; c += 2) {
+            const int sample = u[r * pic->u_stride + c];
+            lit += luma[2 * r * pic->y_stride + 2 * c] >= 210;
+            cool += sample >= 144;
+            high = MAX(high, sample);
+            low  = MIN(low, sample);
+        }
+    }
+    return lit >= 64 && lit <= 208 && cool >= 32 && high - low >= 20 && !dw_group_candidate(pcs, i, x, y);
+}
+
+enum { DW_ISOLATED_Q_DELTA = 48 };
+
+void svt_aom_apply_spatial_detail_boost(PictureControlSet* pcs) {
+    PictureParentControlSet*   p   = pcs->ppcs;
+    const EbPictureBufferDesc* pic = p->enhanced_pic;
+    FrameHeader*               hdr = &p->frm_hdr;
+    QuantizationParams*        q   = &hdr->quantization_params;
+    if (pcs->scs->sb_size != 64 || pcs->slice_type == I_SLICE || p->is_ref || p->is_overlay ||
+        p->frame_superres_enabled || p->frame_resize_enabled || !p->rc_me_distortion || !pic ||
+        !pic->y_buffer || !pic->u_buffer || !pic->v_buffer || !pic->width || pic->color_format != EB_YUV420 ||
+        !q->base_q_idx || hdr->coded_lossless || svt_aom_is_pic_skipped(p))
+        return;
+
+    const int cols    = (pic->width + 63) / 64;
+    const int minimum = MAX(2, (p->b64_total_count + 99) / 100);
+    if (!dw_has_chroma_detail(pcs, cols, minimum))
+        return;
+
+    q->delta_q_ac[PLANE_U] = (int8_t)CLIP3(-63, 63, q->delta_q_ac[PLANE_U] - 12);
+    q->delta_q_dc[PLANE_U] = (int8_t)CLIP3(-63, 63, q->delta_q_dc[PLANE_U] - 12);
+    q->delta_q_ac[PLANE_V] = (int8_t)CLIP3(-63, 63, q->delta_q_ac[PLANE_V] - 48);
+    q->delta_q_dc[PLANE_V] = (int8_t)CLIP3(-63, 63, q->delta_q_dc[PLANE_V] - 48);
+
+    // Leave existing block Q assignments alone. Only signal delta-Q if the
+    // entire picture qualifies and at least one isolated block is selected.
+    const int step = hdr->delta_q_params.delta_q_res;
+    if (q->delta_q_ac[PLANE_U] - q->delta_q_ac[PLANE_V] < 24 || hdr->allow_intrabc || q->base_q_idx < 80 ||
+        p->b64_total_count != pcs->sb_total_count || hdr->delta_q_params.delta_q_present ||
+        (step != 1 && step != 2 && step != 4 && step != 8))
+        return;
+
+    int count = 0;
+    for (int i = 0; i < pcs->sb_total_count; ++i) {
+        if (pcs->sb_ptr_array[i]->qindex != q->base_q_idx)
+            return;
+        if (dw_isolated_candidate(pcs, i, (i % cols) * 64, (i / cols) * 64) && ++count >= minimum)
+            return;
+    }
+    if (!count)
+        return;
+
+    for (int i = 0; i < pcs->sb_total_count; ++i) {
+        if (dw_isolated_candidate(pcs, i, (i % cols) * 64, (i / cols) * 64))
+            pcs->sb_ptr_array[i]->qindex = q->base_q_idx - DW_ISOLATED_Q_DELTA;
+    }
+    hdr->delta_q_params.delta_q_present = 1;
+    pcs->dw_isolated_boost = true;
+}
+
+static inline bool dw_group_selected(const PictureControlSet* pcs, unsigned i) {
+    return i < DW_GROUP_MAX_BLOCKS && (pcs->dw_group_mask[i / 64] & (UINT64_C(1) << (i % 64)));
+}
+
+// Called once before posting tile work, including recodes. Workers only read
+// this picture's mask. Reset it even when a reused picture is ineligible.
+static void dw_prepare_spatial_group(PictureControlSet* pcs) {
+    memset(pcs->dw_group_mask, 0, sizeof(pcs->dw_group_mask));
+    const PictureParentControlSet* p = pcs->ppcs;
+    if (pcs->scs->static_config.tune != TUNE_ANIMATION || pcs->scs->sb_size != 64 ||
+        pcs->slice_type == I_SLICE || p->is_ref || p->is_overlay || p->frame_superres_enabled ||
+        p->frame_resize_enabled || !p->rc_me_distortion || !p->enhanced_pic || !p->enhanced_pic->y_buffer ||
+        p->b64_total_count > DW_GROUP_MAX_BLOCKS || svt_aom_is_pic_skipped(pcs->ppcs))
+        return;
+
+    const int cols = (p->enhanced_pic->width + 63) / 64;
+    if (!cols)
+        return;
+    const int minimum = MAX(7, (p->b64_total_count + 99) / 100);
+    int count = 0, links = 0;
+    uint64_t total = 0;
+    for (int i = 0; i < p->b64_total_count; ++i) {
+        const int col = i % cols;
+        if (!dw_group_candidate(pcs, i, col * 64, (i / cols) * 64))
+            continue;
+        pcs->dw_group_mask[i / 64] |= UINT64_C(1) << (i % 64);
+        ++count;
+        total += p->rc_me_distortion[i];
+        // Count each horizontal, vertical or diagonal neighbor pair once.
+        if (col)
+            links += dw_group_selected(pcs, i - 1);
+        if (i >= cols) {
+            links += dw_group_selected(pcs, i - cols);
+            if (col)
+                links += dw_group_selected(pcs, i - cols - 1);
+            if (col + 1 < cols)
+                links += dw_group_selected(pcs, i - cols + 1);
+        }
+    }
+    // Reject small groups and widely scattered groups with low average error.
+    if (count < minimum || (count >= 2 * minimum && links <= count && total < 4096ULL * 8 * count))
+        memset(pcs->dw_group_mask, 0, sizeof(pcs->dw_group_mask));
+}
+
+static void dw_weight_spatial_search(ModeDecisionContext* md, unsigned full, unsigned fast) {
+    for (int b = 0; b < 2; ++b) {
+        md->full_lambda_md[b]    = MAX(1, (uint32_t)(((uint64_t)md->full_lambda_md[b] * full + 50) / 100));
+        md->full_sb_lambda_md[b] = md->full_lambda_md[b];
+        md->fast_lambda_md[b]    = MAX(1, (uint32_t)(((uint64_t)md->fast_lambda_md[b] * fast + 50) / 100));
+    }
+}
+
 void svt_aom_reset_enc_dec_pic_state(PictureControlSet* pcs) {
+    dw_prepare_spatial_group(pcs);
     reset_segmentation_map(pcs->segmentation_neighbor_map);
     pcs->ppcs->pcs_total_rate = 0;
     pcs->ppcs->size_units     = 0;
@@ -2936,6 +3140,11 @@ EbErrorType svt_aom_mode_decision_kernel_iter(void* context) {
                         pcs,
                         sb_ptr->qindex,
                         svt_aom_get_me_qindex(pcs, sb_ptr, scs->seq_header.sb_size == BLOCK_128X128));
+                    if (dw_group_selected(pcs, sb_index))
+                        dw_weight_spatial_search(md_ctx, 45, 67);
+                    else if (pcs->dw_isolated_boost && pcs->ppcs->frm_hdr.delta_q_params.delta_q_present &&
+                             sb_ptr->qindex + DW_ISOLATED_Q_DELTA == pcs->ppcs->frm_hdr.quantization_params.base_q_idx)
+                        dw_weight_spatial_search(md_ctx, 25, 50);
                     // signals set once per SB (i.e. not per PD)
                     svt_aom_sig_deriv_enc_dec_common(scs, pcs, ed_ctx->md_ctx);
 

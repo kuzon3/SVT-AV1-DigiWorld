@@ -1,16 +1,18 @@
 # SVT-AV1-DigiWorld
 
-**Development build v4.3.1-20-animation-dev** · Windows x64 · AVX2 · CPU encoding
+**Development build v4.3.1-23-animation-dev** · Windows x64 · AVX2 · CPU encoding
 
 DigiWorld is an experimental [SVT-AV1](https://github.com/AOMediaCodec/SVT-AV1/tree/997cac9ccb55ca91e763019df61d89e5981a490e) fork for anime and other things. Animation protects dark outlines, faint shading and still backgrounds. When bright red effects expose block edges, it checks whether a local correction will make the neighboring edges worse.
 
-**Animation is available in the development build.** One command can read a compatible MKV or MP4, encode 10-bit AV1 and write an MKV with the original audio, subtitles and chapters. The application uses four FFmpeg DLLs alongside the executable. It runs without Python, batch launchers, an installed FFmpeg command or a dedicated GPU.
+**New in revisions 21–23** · Animation automatically protects groups of detailed blocks when motion prediction is weak. [Spatial Detail Boost and Blue Correction](#spatial-detail-and-blue-correction) are separate options, both off by default.
 
-**Tunes 1–5 are now supported.** Use the [manual DigiWorld controls](Manual-controls.md) to enable individual features with your preferred tune. Tune 1 remains the default. Random access on tune 3 (IQ) is experimental.
+**Standalone encoding** · One command can read a compatible MKV or MP4, encode 10-bit AV1 and write an MKV with the original audio, subtitles and chapters. The application uses four FFmpeg DLLs alongside the executable. It runs without Python, batch launchers, an installed FFmpeg command or a dedicated GPU.
 
-**Full-episode support is complete for the tested 1080p MKV workflow.** Three episodes passed all 97 checks. This update includes automatic Animation AC for moving characters and a repeatability fix for regional filtering.
+**Tunes 1–5 support manual overrides.** Use the [manual DigiWorld controls](Manual-controls.md) to enable individual features with your preferred tune. Tune 1 remains the default. Random access on tune 3 (IQ) is experimental.
 
-[Getting started](#getting-started) · [Speed presets](#animation-speed-presets) · [Tunes](#tune-roadmap) · [AC](#animation-movement-detail) · [Repeatability](#repeatability) · [Episode results](#full-episode-results) · [Roadmap](#standalone-roadmap) · [Revision history](#revision-history) · [Controls](#controls) · [Benchmarks](#anime-benchmarks) · [Boundary test](#boundary-protection-experiment) · [Credits](#credits)
+**Full-episode support is complete for the tested 1080p MKV workflow.** Three episodes passed all 97 checks. These episode results predate the latest spatial and blue corrections.
+
+[Getting started](#getting-started) · [Speed presets](#animation-speed-presets) · [Tunes](#tune-roadmap) · [Spatial detail](#spatial-detail-and-blue-correction) · [AC](#animation-movement-detail) · [Repeatability](#repeatability) · [Episode results](#full-episode-results) · [Roadmap](#standalone-roadmap) · [Revision history](#revision-history) · [Controls](#controls) · [Benchmarks](#anime-benchmarks) · [Boundary test](#boundary-protection-experiment) · [Credits](#credits)
 
 ## Getting started
 
@@ -54,12 +56,41 @@ Encoding throughput was comparable on this clip. End-to-end FPS includes setup a
 
 ## Tune roadmap
 
-- **Tunes 1–5** support manual overrides for tiling, luminance, static backgrounds, shading, Half Chroma and boundary protection. **Tune 3 (IQ) with random access is experimental** and requires an enabled DigiWorld control. The automatic Animation profile and provisional P4 adjustment remain exclusive to tune 6.
-- **`--tune 6` · Animation** enables selective luminance protection at strength 25, a 3% estimated budget and Guarded temporal balancing with Safeguard. Eligible 10-bit encodes enable Focus and Relay. Full Luma runs when the CDEF search level supports it.
+- **Tunes 1–5** support manual overrides for tiling, luminance, static backgrounds, shading, Half Chroma, boundary protection, Spatial Detail Boost and Blue Correction. **Tune 3 (IQ) with random access is experimental** and requires an enabled DigiWorld control. The automatic Animation profile and provisional P4 adjustment remain exclusive to tune 6.
+- **`--tune 6` · Animation** enables selective luminance protection at strength 25, a 3% estimated budget and Guarded temporal balancing with Safeguard. Eligible 10-bit encodes enable Focus and Relay. Full Luma runs when the CDEF search level supports it. Group runs automatically on eligible pictures.
 - **`--tune 7` · Live Action** is reserved and not yet implemented.
 - **`--tune 8` · VHS** is reserved and not yet implemented.
 
 Tune, preset and CRF are independent. The default tune is still 1. Animation accepts single-pass lossy CRF or CQP. Explicit settings take priority over inherited options. Automatic Live detection, red-effect offsets, Sustained and conditional Half Chroma depend on compatible input and settings. For the tested path use the example above with random access, closed keyframes every 161 frames, AQ 2, no skipping, no resizing and no super-resolution. Watch the log for fallback messages.
+
+## Spatial detail and blue correction
+
+Start with the Animation command above. Group runs automatically on eligible pictures. To try either optional feature, add its flag to that command and choose a new output filename for each comparison.
+
+| Feature | How to enable it | What to look for |
+| --- | --- | --- |
+| Spatial Guarded (Group) | Automatic on `--tune 6` | Dense textures that motion prediction struggles to reproduce. |
+| Spatial Detail Boost | `--spatial-detail-boost 1` | Chroma detail and small bright blue highlights. Check file size as well as detail. |
+| Blue Correction | `--blue-correction 1` | Sharp color steps along block boundaries in blue effects. |
+
+Both switches default to **0**, including on Animation. They work independently on tunes 1–6 with single-pass lossy CRF or CQP. The [manual guide](Manual-controls.md) covers the 64×64 block requirements and conditions that can leave a picture unchanged.
+
+**Group** gives detail more weight during mode selection on eligible non-reference pictures. It skips regions that already have a quantizer offset. Across eight 1080p clips at preset 6 and CRF 28.5, three changed and five matched revision 20 byte for byte. The largest IVF increase was 0.277%. The current 1,024-block limit excludes typical 4K pictures.
+
+**Spatial Detail Boost** uses separate U and V quantizer offsets across a qualifying picture and can give isolated highlights additional local protection. The largest increase in the Animation comparison was 2.543%. On one 97-frame effects excerpt, size increased 11.54% on experimental tune 3 and 8.02% on tune 4. These percentages describe the samples. The switch has no file-size cap.
+
+**Blue Correction** previews a change to a blue chroma (U) coefficient and checks the estimated green error and nearby contours. It waits for neighboring prediction modes before committing the change on a non-reference picture. That keeps the change out of the encoder’s filter search. It requires 10-bit encoding. Measure the decoded video, since encoder reconstruction output (`-o`) and built-in statistics (`--enable-stat-report 1`) are incompatible with this switch.
+
+### Blue Correction results
+
+Each row compares Blue Correction on against off with all other settings matched. Tests used tune 6, preset 6, CRF 28.5, static background 3 and keyframe interval 161. The 11 cases covered 5,066 frames per configuration, including two overlapping windows. The rows use the same material. IVF changes are rounded to five decimal places.
+
+| Spatial Detail Boost | Blue seam flags removed | New flags | Net change | Net U contour change | Largest IVF increase |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Off | 283 | 45 | −238 | −57 | +0.00124% |
+| On | 333 | 38 | −295 | −57 | +0.00135% |
+
+Lower flag counts are better. The project’s source-relative checks count sample pairs, so multiple flags can describe one visible seam. Some frames gained U contours even though the totals fell. The decoded Y and V samples matched the controls, and libvmaf CAMBI (lower is better) was unchanged. CAMBI measures luma banding and can miss chroma changes. FFmpeg with dav1d and libaom produced matching decoded samples on all ten changed outputs. Six cases were byte-identical to their controls with either Boost setting.
 
 ## Animation movement detail
 
@@ -101,6 +132,7 @@ Grades reflect the maintainer’s visual review. Moving characters held more det
 
 ## Standalone roadmap
 
+- Expand spatial and color testing across more titles. Check file growth on tunes 3 and 4, local chroma contours and fine line retention.
 - **Complete and closed** · [Preset 6 (Medium) baseline speed development](#preset-6-speed-results). Animation retains Full search with automatic CPU parallelism by default.
 - The Live reader now normally buffers 12 frames and can temporarily borrow space to finish a pending group. Continue reducing duplicate map storage and measure peak memory on longer encodes. Test ordinary 8 GiB and 16 GiB PCs and a clean Windows installation.
 - Investigate overlapping CPU decoding and analysis with encoding. GPU work is paused. Any future acceleration must reproduce CPU bytes and scores exactly.
@@ -133,6 +165,9 @@ The first three version numbers follow the upstream line. The suffix counts acce
 | 18 | [Preset 6 speed recovery](#preset-6-speed-results) | Keeps Full search and uses automatic CPU parallelism by default. |
 | 19 | [Manual controls on tunes 1–5](Manual-controls.md) | Validates the existing switches across all five tunes. Tune 3 random access remains experimental. |
 | 20 | [Repeatable region filtering](#repeatability) | Clears recycled segmentation state and computes region filter adjustments from the current picture. |
+| 21 | [Spatial Guarded (Group)](#spatial-detail-and-blue-correction) | Animation favors detail in groups of poorly predicted blocks. |
+| 22 | [Spatial Detail Boost](#spatial-detail-and-blue-correction) | Optional paired chroma offsets and isolated highlight protection, with separate U/V matrix signaling. |
+| 23 | [Blue Correction](#blue-correction-results) | Optional delayed U correction with green, contour and neighboring prediction checks. |
 
 ### DigiWorld commits
 
@@ -144,7 +179,8 @@ The numbered revisions track accepted features and milestones. These Git commits
 - [156f6b5](https://github.com/kuzon3/SVT-AV1-DigiWorld/commit/156f6b55cb7c6cb3d06242a58ee9312ecb126ea9) · Manual controls on tunes 1–5
 - [d67b023](https://github.com/kuzon3/SVT-AV1-DigiWorld/commit/d67b023bcc457926f3e3528d4a54c955271a016d) · Tune support documentation
 - [c91f179](https://github.com/kuzon3/SVT-AV1-DigiWorld/commit/c91f179990973fae04b7f5bc5897539ce4ac3607) · Preset 6 speed results and automatic parallelism
-- [Revision 20 source update](https://github.com/kuzon3/SVT-AV1-DigiWorld/commits/main/Source/App/digiworld_version.h) · Animation AC, repeatability and all three episode results
+- [d525896](https://github.com/kuzon3/SVT-AV1-DigiWorld/commit/d5258966702e4dae90058856b246428d357f28db) · Animation AC, repeatability and all three episode results
+- [Revisions 21–23](https://github.com/kuzon3/SVT-AV1-DigiWorld/commits/main/Source/App/digiworld_version.h) · Group, Spatial Detail Boost and Blue Correction
 
 ## Controls
 
@@ -162,6 +198,8 @@ Defaults below apply before Animation or a static profile selects its own settin
 | `--static-background` | 0 | 0 off, 1 reserved (warns and uses 2), 2 Uniform, 3 Refined Large, 4 Large. Mode 4 clears `--mbr`. |
 | `--shade-boost` | 0 | 0 inherits the static mode, 1 selects qualifying intervals, 2 evaluates every interval. |
 | `--half-chroma` | Off on tunes 1–5 | Set 1 to start Live on compatible input or use a supplied 64-pixel ROI. Animation Live enables conditional −12 chroma offsets by default. Set 0 to disable them. Use explicit chroma offsets separately. |
+| `--spatial-detail-boost` | 0 | 1 enables paired chroma offsets and isolated highlight protection. |
+| `--blue-correction` | 0 | 1 enables delayed blue seam correction on eligible 10-bit U transforms. |
 | `--live-boundary` | 0 | 1 enables Focus and Relay together on eligible non-reference 10-bit transforms. Animation enables them by default on 10-bit input. |
 
 **Reserved mode** · Selecting `--static-background 1` prints a warning before the source scan and continues with `--static-background 2` (Uniform). Slot 1 has no implementation of its own. Omitting the option still selects mode 0 (off).

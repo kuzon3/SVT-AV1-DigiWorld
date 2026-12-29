@@ -1038,6 +1038,9 @@ EbErrorType svt_aom_mode_decision_configuration_kernel_iter(void* context) {
     pcs->avg_cnt_zeromv   = 0;
     // Init block selection
     set_global_motion_field(pcs);
+    pcs->dw_isolated_boost = false;
+    if (scs->static_config.spatial_detail_boost)
+        svt_aom_apply_spatial_detail_boost(pcs);
 
     svt_av1_qm_init(pcs->ppcs);
     // Initialize the rate estimation tables for the frame
