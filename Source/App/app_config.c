@@ -486,6 +486,14 @@ static EbErrorType set_cfg_roi_map_file(EbConfig* cfg, const char* token, const 
     return open_file(&cfg->roi_map_file, token, value, "r");
 }
 #if CONFIG_ENABLE_FILM_GRAIN
+#ifdef DW_MEDIA
+static EbErrorType set_grain_preservation(EbConfig *cfg, const char *token, const char *value) {
+    if (value[0] < '0' || value[0] > '3' || value[1])
+        return validate_error(EB_ErrorBadParameter, token, value);
+    cfg->grain_preservation = value[0] - '0';
+    return EB_ErrorNone;
+}
+#endif
 static EbErrorType set_cfg_fgs_table_path(EbConfig* cfg, const char* token, const char* value) {
     EbErrorType ret  = EB_ErrorBadParameter;
     FILE*       file = NULL;
@@ -1053,6 +1061,9 @@ ConfigDescription config_entry_specific[] = {
      "Apply denoising when film grain is ON, default is 0 [0: no denoising, film grain data is "
      "still in frame header, 1: level of denoising is set by the film-grain parameter]"},
 
+#ifdef DW_MEDIA
+    {"--grain-preservation", "Luma grain [0: off (default), 1: two profiles, 2: source matched, 3: heavy]. Limited-range 1080p10 standalone scan"},
+#endif
     {FGS_TABLE_TOKEN, "Set the film grain model table path"},
 #endif
     // --- start: SUPER-RESOLUTION SUPPORT
@@ -1292,6 +1303,9 @@ ConfigEntry config_entry[] = {
 #if CONFIG_ENABLE_FILM_GRAIN
     {FILM_GRAIN_TOKEN, "FilmGrain", set_cfg_generic_token},
     {FILM_GRAIN_DENOISE_APPLY_TOKEN, "FilmGrainDenoise", set_cfg_generic_token},
+#ifdef DW_MEDIA
+    {"--grain-preservation", "GrainPreservation", set_grain_preservation},
+#endif
     {FGS_TABLE_TOKEN, "FilmGrainTable", set_cfg_fgs_table_path},
 #endif
 
@@ -1456,6 +1470,9 @@ void svt_config_dtor(EbConfig* app_cfg) {
         app_cfg->fgs_table_path = NULL;
     }
 
+#ifdef DW_MEDIA
+    free(app_cfg->grain_scan);
+#endif
     free_film_grain_table(&app_cfg->fgs_table);
 
     for (size_t i = 0; i < app_cfg->forced_keyframes.count; ++i) {
@@ -2484,6 +2501,15 @@ EbErrorType read_command_line(int32_t argc, char* const argv[], EncChannel* chan
     /********************** Parse parameters from input file if in y4m format **************************/
     /********************** overriding config file and command line inputs    **************************/
     /***************************************************************************************************/
+#ifdef DW_MEDIA
+    EbConfig *gc = channel->app_cfg;
+    if (gc->grain_preservation && (gc->fgs_table_path || gc->config.film_grain_denoise_strength ||
+                                  gc->config.pass || gc->config.resize_mode || gc->config.superres_mode)) {
+        fprintf(stderr, "--grain-preservation requires single-pass, unscaled input without --film-grain or --fgs-table.\n");
+        free(config_strings);
+        return EB_ErrorBadParameter;
+    }
+#endif
     if (channel->app_cfg->y4m_input == true) {
         int32_t ret_y4m =
 #ifdef DW_MEDIA

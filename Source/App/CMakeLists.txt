@@ -52,7 +52,7 @@ if(TARGET safestringlib)
 endif()
 
 if(DW_MEDIA_SDK)
-    target_sources(SvtAv1EncApp PRIVATE dw_media.c dw_maps.c dw_tiles.c)
+    target_sources(SvtAv1EncApp PRIVATE dw_media.c dw_maps.c dw_tiles.c dw_grain.c)
     set_source_files_properties(dw_tiles.c PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     target_include_directories(SvtAv1EncApp SYSTEM PRIVATE "${DW_MEDIA_SDK}/include")
     foreach(component avformat avcodec swscale avutil)

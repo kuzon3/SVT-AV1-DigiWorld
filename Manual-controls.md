@@ -1,6 +1,21 @@
 # DigiWorld manual controls for tunes 1–5
 
-Development build v4.3.1-23-animation-dev. The default tune remains 1. Choose a tune for its original optimization and enable only the controls you want. Automatic Animation defaults and the experimental P4 adjustment stay on tune 6.
+Development build v4.3.1-24-animation-dev. The default tune remains 1. Choose a tune for its original optimization and enable only the controls you want. Automatic Animation defaults and the experimental P4 adjustment stay on tune 6.
+
+## Grain preservation
+
+The standalone encoder accepts `--grain-preservation 0–3`. The switch is manual, even on Animation. The first two active modes estimate the source texture. The decoder synthesizes a fresh luma pattern, so individual source grain pixels can differ.
+
+| Value | Behavior |
+|---|---|
+| 0 | Off by default. Leaves stock SVT grain options available. |
+| 1 | Two Profiles. Reuses up to two representative strength curves per analysis group. |
+| 2 | Source Matched. Fits a two-profile and per-frame blend to local source strength. Recommended starting point. |
+| 3 | Heavy. Adds the original two-profile and per-frame curves at full strength. Can substantially exceed the source. |
+
+Use seekable limited-range SDR 1920×1080 4:2:0 H.264 media via the existing reader, or seekable 10-bit 4:2:0 Y4M. Use 10-bit output, a single pass, no resizing, no skipping and no extra input buffering. Keep `--film-grain` off and omit `--fgs-table` with modes 1–3. For the tested setup use `--keyint 161`. The estimator can leave clean frames untreated. Enable AV1 film grain synthesis in the player to see the result.
+
+The estimator is compiled as C into the Windows media build. It shares the source scan and needs no Python runtime, generated table files or additional libraries. [Full episode grain test](README.md#full-episode-grain-test)
 
 ## Blue Correction
 

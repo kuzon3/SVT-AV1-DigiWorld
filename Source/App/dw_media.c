@@ -239,6 +239,7 @@ static int scan_media(EbConfig *cfg) {
     if(m.fps.num<=0 || m.fps.den<=0 || av_q2d(m.fps)>240 || m.tb.num<=0 || m.tb.den<=0)
         return error("Invalid frame clock",0);
     int maps=cfg->config.static_background || cfg->config.shade_boost;
+    int grain=cfg->grain_preservation;
     uint8_t *pic=NULL;
     int rc=0;
     fprintf(stderr,"DigiWorld: scanning presentation times for stream %d%s.\n",m.video,maps?" and static regions":"");
@@ -253,8 +254,10 @@ static int scan_media(EbConfig *cfg) {
                av_frame_get_side_data(f,AV_FRAME_DATA_MASTERING_DISPLAY_METADATA) ||
                av_frame_get_side_data(f,AV_FRAME_DATA_CONTENT_LIGHT_LEVEL))
                 return error("Unsupported dimensions or HDR metadata",0);
-            if(maps) {
-                if(m.width!=1920 || m.height!=1080 || !dw_scan_begin(cfg))
+            if(grain && (m.width!=1920 || m.height!=1080 || m.range==AVCOL_RANGE_JPEG))
+                return error("Grain preservation requires limited-range 1920x1080 input",0);
+            if(maps || grain) {
+                if(m.width!=1920 || m.height!=1080 || (maps && !dw_scan_begin(cfg)))
                     return error("Native static and shade modes require 1080p and AVX2",0);
                 pic=av_malloc((size_t)m.width*m.height*3+AV_INPUT_BUFFER_PADDING_SIZE);
                 if(!pic) return 0;
@@ -265,7 +268,9 @@ static int scan_media(EbConfig *cfg) {
            (dw_mkv() && av_rescale_q(t,m.tb,(AVRational){1,1000})<=
                          av_rescale_q(m.ticks[m.count-1],m.tb,(AVRational){1,1000})))) ||
            f->width!=m.width || f->height!=m.height || (f->flags&AV_FRAME_FLAG_INTERLACED) ||
-           (maps && (!convert(r,pic,NULL,NULL) || !dw_scan_frame((const uint16_t *)pic)))) {
+           ((maps || grain) && (!convert(r,pic,NULL,NULL) ||
+            (maps && !dw_scan_frame((const uint16_t *)pic)) ||
+            (grain && !dw_grain_frame(cfg,(const uint16_t *)pic))))) {
             av_free(pic); return error("Invalid presentation clock, interlacing or failed map scan",0);
         }
         if(m.count==m.capacity) {
@@ -389,7 +394,15 @@ static int side_streams(void) {
     return 1;
 }
 int dw_prepare(EbConfig *cfg) {
+    if(cfg->grain_preservation && ((!dw_input() && (!cfg->y4m_input || cfg->input_file_is_fifo)) ||
+       cfg->config.source_width!=1920 || cfg->config.source_height!=1080 ||
+       cfg->input_bit_depth!=10 || cfg->config.encoder_bit_depth!=10 ||
+       cfg->config.encoder_color_format!=EB_YUV420 || cfg->config.color_range ||
+       cfg->buffered_input!=-1 || cfg->frames_to_be_skipped || cfg->config.pass ||
+       cfg->config.transfer_characteristics==16 || cfg->config.transfer_characteristics==18))
+        return error("Grain preservation requires seekable 1080p limited SDR 4:2:0 media or 10-bit Y4M, single pass, no skipping or buffering",0);
     if(!dw_maps_bind(cfg)) return error("Cannot prepare maps for this input",0);
+    if(cfg->grain_preservation && !dw_grain_finish(cfg)) return error("Cannot prepare grain events",0);
     if(!m.dst) return 1;
     if(!m.src) {
         m.width=cfg->config.source_width; m.height=cfg->config.source_height;

@@ -206,6 +206,10 @@ typedef struct EbConfig {
     void *live_red_state;
     SvtAv1RoiMap* roi_map;
 
+#ifdef DW_MEDIA
+    int            grain_preservation;
+    void*          grain_scan;
+#endif
     char*          fgs_table_path;
     FilmGrainTable fgs_table;
 } EbConfig;

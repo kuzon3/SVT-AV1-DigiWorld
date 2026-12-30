@@ -158,11 +158,13 @@ static int from_y4m(EbConfig *cfg) {
         cfg->frames_to_be_encoded < 1 || cfg->frames_to_be_skipped) return 0;
     int64_t start = _ftelli64(fp);
     uint16_t *pic = malloc(SAMPLES*sizeof(*pic));
-    int ok = pic && start >= 0 && dw_scan_begin(cfg);
+    int maps = cfg->config.static_background || cfg->config.shade_boost;
+    int ok = pic && start >= 0 && (!maps || dw_scan_begin(cfg));
     for (int64_t i=0; ok && i<cfg->frames_to_be_encoded; ++i) {
         char line[64];
         ok = fgets(line,sizeof line,fp) && !strcmp(line,"FRAME\n") &&
-             fread(pic,sizeof(*pic),SAMPLES,fp)==SAMPLES && dw_scan_frame(pic);
+             fread(pic,sizeof(*pic),SAMPLES,fp)==SAMPLES && (!maps || dw_scan_frame(pic)) &&
+             (!cfg->grain_preservation || dw_grain_frame(cfg,pic));
     }
     free(pic);
     return ok && !_fseeki64(fp,start,SEEK_SET);
@@ -181,7 +183,8 @@ static void audit(const char *name,const uint8_t *p,int stride) {
 }
 int dw_scan_ready(void) { return shade_map != NULL; }
 int dw_maps_bind(EbConfig *cfg) {
-    if (!cfg->config.static_background && !cfg->config.shade_boost) return 1;
+    if (!cfg->config.static_background && !cfg->config.shade_boost)
+        return !cfg->grain_preservation || dw_input() || from_y4m(cfg);
     if (cfg->config.source_width != 1920 || cfg->config.source_height != 1080) return 0;
     // Raw and stdin retain their external-map path.
     if (!state && (!cfg->y4m_input || cfg->input_file_is_fifo)) return !dw_input();

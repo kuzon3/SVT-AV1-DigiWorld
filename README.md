@@ -1,22 +1,24 @@
 # SVT-AV1-DigiWorld
 
-**Development build v4.3.1-23-animation-dev** · Windows x64 · AVX2 · CPU encoding
+**Development build v4.3.1-24-animation-dev** · Windows x64 · AVX2 · CPU encoding
+
+[**Download the Windows x64 ZIP**](https://github.com/kuzon3/SVT-AV1-DigiWorld/releases/download/v4.3.1-24-animation-dev/SVT-AV1-DigiWorld-v4.3.1-24-animation-dev-win-x64.zip) · [Dev release and checksum](https://github.com/kuzon3/SVT-AV1-DigiWorld/releases/tag/v4.3.1-24-animation-dev)
 
 DigiWorld is an experimental [SVT-AV1](https://github.com/AOMediaCodec/SVT-AV1/tree/997cac9ccb55ca91e763019df61d89e5981a490e) fork for anime and other things. Animation protects dark outlines, faint shading and still backgrounds. When bright red effects expose block edges, it checks whether a local correction will make the neighboring edges worse.
 
-**New in revisions 21–23** · Animation automatically protects groups of detailed blocks when motion prediction is weak. [Spatial Detail Boost and Blue Correction](#spatial-detail-and-blue-correction) are separate options, both off by default.
+**New in revision 24** · [Grain preservation](#grain-preservation) is an optional native feature. In a [full episode test](#full-episode-grain-test), Mode 2 brought median texture strength to **102.44% of the source** with **0.183%** MKV growth.
 
 **Standalone encoding** · One command can read a compatible MKV or MP4, encode 10-bit AV1 and write an MKV with the original audio, subtitles and chapters. The application uses four FFmpeg DLLs alongside the executable. It runs without Python, batch launchers, an installed FFmpeg command or a dedicated GPU.
 
 **Tunes 1–5 support manual overrides.** Use the [manual DigiWorld controls](Manual-controls.md) to enable individual features with your preferred tune. Tune 1 remains the default. Random access on tune 3 (IQ) is experimental.
 
-**Full-episode support is complete for the tested 1080p MKV workflow.** Three episodes passed all 97 checks. These episode results predate the latest spatial and blue corrections.
+**Full-episode support is complete for the tested 1080p MKV workflow.** The first three episodes passed all 97 checks. The separate revision 24 grain test passed all 39 checks.
 
-[Getting started](#getting-started) · [Speed presets](#animation-speed-presets) · [Tunes](#tune-roadmap) · [Spatial detail](#spatial-detail-and-blue-correction) · [AC](#animation-movement-detail) · [Repeatability](#repeatability) · [Episode results](#full-episode-results) · [Roadmap](#standalone-roadmap) · [Revision history](#revision-history) · [Controls](#controls) · [Benchmarks](#anime-benchmarks) · [Boundary test](#boundary-protection-experiment) · [Credits](#credits)
+[Getting started](#getting-started) · [Grain test](#full-episode-grain-test) · [Speed presets](#animation-speed-presets) · [Tunes](#tune-roadmap) · [Spatial detail](#spatial-detail-and-blue-correction) · [AC](#animation-movement-detail) · [Repeatability](#repeatability) · [Episode results](#full-episode-results) · [Roadmap](#standalone-roadmap) · [Revision history](#revision-history) · [Controls](#controls) · [Benchmarks](#anime-benchmarks) · [Boundary test](#boundary-protection-experiment) · [Credits](#credits)
 
 ## Getting started
 
-See the [Windows build guide](BUILD-DigiWorld.md) for the source dependencies and build steps. Run the example from the output directory with the four DLLs beside the executable.
+Download the Windows x64 ZIP above and extract the whole folder. Keep the four DLLs beside the EXE. On an AVX2-capable PC, open a terminal in the extracted folder and run the command below with your input filename. This unsigned development build is a command-line application. To compile it yourself, see the [Windows build guide](BUILD-DigiWorld.md).
 
 ```bat
 SVT-AV1-DigiWorld.exe -i "input.mkv" -b "animation.mkv" --tune 6 --preset 6 --crf 28.5 --rc 0 --passes 1 --keyint 161 --static-background 3 --progress 2
@@ -27,6 +29,42 @@ Use a new output filename. Leave out `--lp` to let the encoder choose CPU parall
 - **Input** · Tested on local progressive SDR H.264 4:2:0 in MKV and MP4. The full Animation workflow targets limited-range 1920×1080 and 10-bit 4:2:0 encoder input. The reader assumes limited range if the range tag is absent. The native static and shade scanner requires 1080p. Raw and pipe workflows can still require external maps.
 - **Output** · MKV keeps source presentation timestamps at millisecond resolution. Compatible tracks, languages, default and forced flags, chapters and supported attachments can be copied. Incompatible tracks can stop the job. IVF remains available for video only.
 - **Stream selection** · Use `--video-stream N`, `--audio-stream N` or `--subtitle-stream N` with an absolute zero-based input stream index. By default the reader chooses the default video or first regular video and attempts to copy all audio and subtitle streams. Use `--video-only` to omit other tracks and chapters. Frame-limited MKV tests with media input require this option.
+
+## Grain preservation
+
+Use `--grain-preservation 2` to bring back the look of film grain on a textured source. The encoder measures texture in quiet areas and signals standard AV1 luma grain parameters. The player synthesizes a fresh pattern at playback. Enable AV1 film grain synthesis in the player to see it.
+
+| Mode | What it does |
+| --- | --- |
+| 0 · Off | Default for every tune, including Animation. |
+| 1 · Two Profiles | Reuses up to two representative texture profiles per analysis group. |
+| 2 · Source Matched | Combines the profiles with per-frame measurements and adjusts strength toward the source. Recommended starting point. |
+| 3 · Heavy | Adds the two estimates at full strength. Can substantially exceed the original grain. |
+
+Use a seekable, limited-range SDR 1920×1080 source with 4:2:0 sampling. The direct reader supports compatible H.264 media. The grain scan also accepts seekable 10-bit 4:2:0 Y4M. Use 10-bit output and one pass. Leave resizing, frame skipping, extra input buffering and stock film grain off. Omit `--fgs-table`. Clean frames can remain untreated.
+
+### Full episode grain test
+
+**Yu Yu Hakusho, episode 58** · Mode 2 brought the median measured texture strength to **102.44% of the source**, up from **36.38%** in revision 23. A result of 100% means equal strength. The measurement includes fine detail and cannot tell whether individual grain pixels match.
+
+| Measurement | r23 · Grain off | r24 · Source Matched |
+| --- | ---: | ---: |
+| Median texture strength relative to source · closer to 100% is better | 36.38% | **102.44%** |
+| Samples within 80–120% of source strength · higher is better | 0 of 177 (0%) | **170 of 177 (96.05%)** |
+| Mean absolute distance from 100% · lower is better | 63.01 percentage points | **4.99 percentage points** |
+| AV1 video payload | 197,367,538 bytes | 198,595,046 bytes (+0.622%) |
+| Complete MKV | 671,420,168 bytes | 672,648,185 bytes (+0.183%) |
+| Maintainer’s playback grade | B++ | **A--** |
+
+We compared high-frequency luma strength in quiet areas at 179 matching positions across the episode. Two had insufficient texture to score. Of the remaining 177, **174 (98.31%)** moved closer to the source, three tied and none moved farther away. Seven stayed below 80%. These percentages describe the sample, not a frame-by-frame grain match across the episode.
+
+FFmpeg with libdav1d verified that all **34,096** decoded frames matched r23 before grain synthesis on Y, U and V. The r24 run passed **39 of 39** technical checks. Playback showed less obvious compression artifacts and banding, though careful inspection still revealed bands. The encoder averaged 81.48 fps versus 90.48 fps for r23 in separate runs under different loads.
+
+To reproduce the Mode 2 settings with your own compatible source, run this from the extracted folder.
+
+```bat
+SVT-AV1-DigiWorld.exe -i "input.mkv" -b "grain.mkv" --tune 6 --preset 6 --rc 0 --crf 28.5 --passes 1 --keyint 161 --static-background 3 --spatial-detail-boost 1 --blue-correction 1 --progress 2 --grain-preservation 2
+```
 
 ## Animation speed presets
 
@@ -132,6 +170,8 @@ Grades reflect the maintainer’s visual review. Moving characters held more det
 
 ## Standalone roadmap
 
+- Validate grain strength and playback across more sources. Investigate residual banding and green edge errors.
+
 - Expand spatial and color testing across more titles. Check file growth on tunes 3 and 4, local chroma contours and fine line retention.
 - **Complete and closed** · [Preset 6 (Medium) baseline speed development](#preset-6-speed-results). Animation retains Full search with automatic CPU parallelism by default.
 - The Live reader now normally buffers 12 frames and can temporarily borrow space to finish a pending group. Continue reducing duplicate map storage and measure peak memory on longer encodes. Test ordinary 8 GiB and 16 GiB PCs and a clean Windows installation.
@@ -168,6 +208,7 @@ The first three version numbers follow the upstream line. The suffix counts acce
 | 21 | [Spatial Guarded (Group)](#spatial-detail-and-blue-correction) | Animation favors detail in groups of poorly predicted blocks. |
 | 22 | [Spatial Detail Boost](#spatial-detail-and-blue-correction) | Optional paired chroma offsets and isolated highlight protection, with separate U/V matrix signaling. |
 | 23 | [Blue Correction](#blue-correction-results) | Optional delayed U correction with green, contour and neighboring prediction checks. |
+| 24 | [Grain preservation](#grain-preservation) | Optional native luma grain synthesis with Two Profiles, Source Matched and Heavy modes. |
 
 ### DigiWorld commits
 
@@ -180,7 +221,8 @@ The numbered revisions track accepted features and milestones. These Git commits
 - [d67b023](https://github.com/kuzon3/SVT-AV1-DigiWorld/commit/d67b023bcc457926f3e3528d4a54c955271a016d) · Tune support documentation
 - [c91f179](https://github.com/kuzon3/SVT-AV1-DigiWorld/commit/c91f179990973fae04b7f5bc5897539ce4ac3607) · Preset 6 speed results and automatic parallelism
 - [d525896](https://github.com/kuzon3/SVT-AV1-DigiWorld/commit/d5258966702e4dae90058856b246428d357f28db) · Animation AC, repeatability and all three episode results
-- [Revisions 21–23](https://github.com/kuzon3/SVT-AV1-DigiWorld/commits/main/Source/App/digiworld_version.h) · Group, Spatial Detail Boost and Blue Correction
+- [da3f3f2](https://github.com/kuzon3/SVT-AV1-DigiWorld/commit/da3f3f26a5f2f2ebb47fc883a3e02b0238eea0d2) · Group, Spatial Detail Boost and Blue Correction
+- [Revision 24](https://github.com/kuzon3/SVT-AV1-DigiWorld/tree/v4.3.1-24-animation-dev) · Native grain preservation and first Windows dev package
 
 ## Controls
 
@@ -200,6 +242,7 @@ Defaults below apply before Animation or a static profile selects its own settin
 | `--half-chroma` | Off on tunes 1–5 | Set 1 to start Live on compatible input or use a supplied 64-pixel ROI. Animation Live enables conditional −12 chroma offsets by default. Set 0 to disable them. Use explicit chroma offsets separately. |
 | `--spatial-detail-boost` | 0 | 1 enables paired chroma offsets and isolated highlight protection. |
 | `--blue-correction` | 0 | 1 enables delayed blue seam correction on eligible 10-bit U transforms. |
+| `--grain-preservation` | 0 | 1 Two Profiles, 2 Source Matched, 3 Heavy. See [grain input requirements](#grain-preservation). |
 | `--live-boundary` | 0 | 1 enables Focus and Relay together on eligible non-reference 10-bit transforms. Animation enables them by default on 10-bit input. |
 
 **Reserved mode** · Selecting `--static-background 1` prints a warning before the source scan and continues with `--static-background 2` (Uniform). Slot 1 has no implementation of its own. Omitting the option still selects mode 0 (off).
@@ -269,7 +312,7 @@ Relay retained all 82 frame wins from Focus on the jump measure. Y and U samples
 
 ## Credits
 
-- [FFmpeg contributors](https://github.com/FFmpeg/FFmpeg/tree/74e4393595cf2b5857f0da925c4e0dd74ea306e5) provide the shared libraries for demuxing, H.264 decoding, pixel conversion and Matroska output. DigiWorld integrates the libraries with its own timing, track selection, map preparation and muxing code. The SDK build uses [zlib](https://github.com/madler/zlib/tree/v1.3.1) for compressed Matroska data. No external dependency source or binaries are bundled in the fork changes.
+- [FFmpeg contributors](https://github.com/FFmpeg/FFmpeg/tree/74e4393595cf2b5857f0da925c4e0dd74ea306e5) provide the shared libraries for demuxing, H.264 decoding, pixel conversion and Matroska output. DigiWorld integrates the libraries with its own timing, track selection, map preparation and muxing code. The SDK build uses [zlib](https://github.com/madler/zlib/tree/v1.3.1) for compressed Matroska data. The Windows ZIP includes the four shared FFmpeg libraries, licensing notices, corresponding FFmpeg and zlib sources and SDK build instructions.
 
 - [Alliance for Open Media and SVT-AV1 contributors](https://github.com/AOMediaCodec/SVT-AV1/tree/997cac9ccb55ca91e763019df61d89e5981a490e) provided the encoder, including temporal dependency modeling, rate control, segmentation, transforms and CDEF. DigiWorld modifies those paths and the application. See the [original upstream README](https://github.com/AOMediaCodec/SVT-AV1/blob/997cac9ccb55ca91e763019df61d89e5981a490e/README.md) for project details. The original source headers, license, patent notice and third-party notices remain in place.
 - [nekotrix and SVT-AV1-Essential](https://github.com/nekotrix/SVT-AV1-Essential/blob/2a341eb3ac218bfabbf20dc8e5a80ce20370c76c/Source/Lib/Globals/enc_handle.c#L4750-L4788) supplied the long-side tile thresholds and layout policy. DigiWorld reimplemented the selection in enc_handle.c, made it opt-in and preserved manual settings on either axis.
